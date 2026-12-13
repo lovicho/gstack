@@ -74,7 +74,7 @@ out=; prev=; for a in "$@"; do [ "$prev" = -o ] && out=$a; prev=$a; done
 [ -n "$out" ] || { printf '%s\\n' OK; exit 0; }
 printf '%s\\n' "$FAKE_REVIEW_ID" >> "$FAKE_CALLS"
 cat > /dev/null
-printf '%s\\n' "$FAKE_REVIEW_ID: current findings" "No issues found." "Recommendation: fix $FAKE_REVIEW_ID because this is the current finding." > "$out"
+printf '%s\\n' "$FAKE_REVIEW_ID: current findings" "No issues found." "Recommendation: fix $FAKE_REVIEW_ID because this is the current finding." 'VERDICT: CLEAN' > "$out"
 printf '%s\\n' '{"type":"turn.completed"}'
 printf '%s\\n' "$FAKE_REVIEW_ID: current stderr" >&2
 exit "$FAKE_CODEX_STATUS"
@@ -99,16 +99,16 @@ exec ${quote(Bun.which('cat')!)} "$@"
       }));
     };
     // #2914: the selected model and its source are printed before the paid call.
-    const selected = (cached = false) => `CODEX_MODEL: gpt-6-astra (exec; role: plan-review, tier: frontier; source: gstack catalog frontier/openai (verified 2026-10-07))\nAUTH_OK\nMODEL_OK${cached ? ' (cached)' : ''}\nHINT: If the review rejects the selected model, repair its winning source: gstack-config set model_frontier_openai <model-id>; gstack-config set plan_review_tier smart; gstack-config set plan_review_tier host.\n`;
+    const selected = (cached = false) => `CODEX_MODEL: gpt-6.3-astra (exec; role: plan-review, tier: frontier; source: gstack catalog frontier/openai (verified 2026-12-11))\nAUTH_OK\nMODEL_OK${cached ? ' (cached)' : ''}\nHINT: If the review rejects the selected model, repair its winning source: gstack-config set model_frontier_openai <model-id>; gstack-config set plan_review_tier smart; gstack-config set plan_review_tier host.\n`;
     return { dir, run, stale, staleError, calls, selected,
       created: () => fs.existsSync(created) ? fs.readFileSync(created, 'utf8').trim().split('\n') : [],
       cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
   }
 
-  const findings = (id: string) => `${id}: current findings\nNo issues found.\nRecommendation: fix ${id} because this is the current finding.\n`;
+  const findings = (id: string) => `${id}: current findings\nNo issues found.\nRecommendation: fix ${id} because this is the current finding.\nVERDICT: CLEAN\n`;
   // INV-1: the verdict-form validator prints its verdict before the completed status.
-  const unavailable = (id: string) => `${findings(id)}VERDICT: unavailable\nFINDINGS: none\nREASON: execution_failed\n`;
-  const completed = (id: string) => `${findings(id)}VERDICT: clean\nFINDINGS: none\nOUTSIDE_STATUS: completed provider=codex host=claude\n`;
+  const unavailable = (id: string) => `${findings(id)}VERDICT: unavailable\nFINDINGS: none\nOUTSIDE_USAGE: unknown\nREASON: execution_failed\n`;
+  const completed = (id: string) => `${findings(id)}VERDICT: clean\nFINDINGS: none\nOUTSIDE_USAGE: unknown\nOUTSIDE_STATUS: completed provider=codex host=claude\n`;
 
   test('fresh shells retain the current stderr and clean its exact temporary file', () => {
     const f = fixture();
@@ -184,14 +184,17 @@ function boundedOutsideVoice(content: string): string {
   return content.match(/\*\*Bounded outside-voice wait[\s\S]*?(?=\*\*(?:Integrate reviewer findings|Cross-model tension):\*\*)/)?.[0] ?? '';
 }
 function hasBoundedOutsideVoiceWait(content: string): boolean {
-  const fallback = boundedOutsideVoice(content);
-  return ['Bounded outside-voice wait', 'subagent_type: "Plan"', 'run_in_background: true',
-    'Immediately call TaskOutput', 'block: true', 'timeout: 300000', 'Make one wait only',
-    '`<retrieval_status>` must be `success`', '`<task_id>` must match', '`<task_type>` must be `local_agent`',
-    '`<status>`\n   must be `completed`', '`<output>` must be nonempty', 'must be no outer\n   `<error>`',
+  // #3182: Claude Code 2.1.277 removed TaskOutput. The deadline is a background
+  // timer the host reports when it exits; TaskStop ends whichever task lost.
+  const fallback = boundedOutsideVoice(content).replace(/\s+/g, ' ');
+  return ['Bounded outside-voice wait', '`command: "sleep 300"`', 'subagent_type: "Plan"', 'run_in_background: true',
+    'End your turn and wait for task notifications', 'Make one wait only',
+    '`<task-notification>`', '`<task-id>` must match the agent ID', '`<status>` must be `completed`',
+    'is waiting on its own background work', 'must be nonempty',
     'identifiable complete', 'Reject raw or in-progress transcripts',
-    'call TaskStop with the same ID', 'Ignore partial or late results',
+    'call TaskStop with the timer', 'TaskStop with the same ID', 'Ignore partial or late results',
     'STATUS = "unavailable", SOURCE = "none", OUTSIDE_STATUS = "unavailable"'].every(part => fallback.includes(part))
+    && !fallback.includes('TaskOutput')
     && /Skip (?:Integrate reviewer findings and )?Cross-model tension\. Persist an unavailable result/.test(fallback);
 }
 
@@ -230,22 +233,23 @@ describe('outside-voice dispatch contract', () => {
     expect(prompt).toContain('explicit user approval');
   });
 
-  test('fallback uses one exact-ID wait and explicit cancellation without a model override', () => {
+  test('fallback uses one host-timed wait and explicit cancellation without a model override', () => {
     expect(hasBoundedOutsideVoiceWait(rendered)).toBe(true);
-    expectMentions(fallback, [['before', 'taskoutput', 'dispatch']], 'fallback');
+    expectMentions(fallback, [['before', 'taskstop', 'dispatch']], 'fallback');
     expectMentions(fallback, [['without', 'unavailable', 'launching']], 'fallback');
     expect(fallback).toContain('Do not set a model\noverride');
-    expectMentions(fallback, [['wait', 'dispatch/cancellation', 'five-minute']], 'fallback');
-    expectTokens(fallback, ['`agentId`'], 'fallback');
+    expectMentions(fallback, [['five-minute', 'host timer']], 'fallback');
+    expect(fallback).toContain('Keep the returned agent ID');
     expectMentions(fallback, [['do not', 'returned', 'launch']], 'fallback');
-    expectMentions(fallback, [['does not', 'taskoutput', 'timeout']], 'fallback');
+    expectMentions(fallback, [['report directly', 'no enforced deadline', 'no credit']], 'fallback');
+    expect(fallback).not.toContain('TaskOutput');
     expect(fallback).not.toContain('allowed_tools');
     expect(fallback).not.toContain('run_in_background: false');
   });
 
   test('only the matching completed final report can enter agreement and persistence', () => {
-    for (const guard of ['<retrieval_status>', '<task_id>', '<task_type>', 'local_agent', '<status>', 'completed',
-      '<output>', 'nonempty', 'no outer', '<error>', 'identifiable complete',
+    for (const guard of ['<task-notification>', '<task-id>', 'must match the agent ID', '<status>', 'completed',
+      '<summary>', '<result>', 'nonempty', 'is waiting on its own background', 'turn limit', 'identifiable',
       'Reject raw or in-progress transcripts', 'do not extract\n   finding fragments from them']) expect(fallback).toContain(guard);
     expectMentions(fallback, [['do not', 'completeness', 'establish']], 'fallback');
     expect(fallback).not.toContain('isRawTranscript');
@@ -269,13 +273,14 @@ describe('outside-voice dispatch contract', () => {
 
   test('the generated-carrier exception rejects missing wait, cancellation or result guards', () => {
     expect(hasBoundedOutsideVoiceWait(rendered)).toBe(true);
-    for (const guard of ['subagent_type: "Plan"', 'timeout: 300000', 'call TaskStop with the same ID',
-      '<status>', '<output>', 'Reject raw or in-progress transcripts',
+    for (const guard of ['subagent_type: "Plan"', 'sleep 300', 'TaskStop with the same ID', 'call TaskStop with the timer',
+      '<status>', '<task-notification>', 'Reject raw or in-progress transcripts',
       'Ignore partial or late results', 'Skip Cross-model tension. Persist an unavailable result',
       'STATUS = "unavailable", SOURCE = "none", OUTSIDE_STATUS = "unavailable"']) {
       expect(hasBoundedOutsideVoiceWait(rendered.replaceAll(guard, 'missing guard')), guard).toBe(false);
     }
     expect(hasBoundedOutsideVoiceWait('Dispatch via the Agent tool with run_in_background: true')).toBe(false);
+    expect(hasBoundedOutsideVoiceWait(rendered.replace('Make one wait only', 'Make one wait only with TaskOutput'))).toBe(false);
   });
 
   test('expanded Codex availability states preserve the same bounded dispatch guards', () => {
@@ -283,7 +288,7 @@ describe('outside-voice dispatch contract', () => {
     expect(expanded).not.toBe(rendered);
     for (const content of [rendered, expanded]) {
       expect(hasBoundedOutsideVoiceWait(content)).toBe(true);
-      expect(hasBoundedOutsideVoiceWait(content.replace('call TaskStop with the same ID', 'missing cancellation'))).toBe(false);
+      expect(hasBoundedOutsideVoiceWait(content.replace('TaskStop with the same ID', 'missing cancellation'))).toBe(false);
     }
   });
 
@@ -293,6 +298,11 @@ describe('outside-voice dispatch contract', () => {
       {
         expectMentions(output, [['without', 'unavailable', 'launching']], 'output');
         expectMentions(output, [['do not', 'completed', 'reviewer']], 'output');
+        if (host.name === 'codex') {
+          expect(output).toContain('Codex offers no read-only Plan subagent type');
+          expect(output).not.toMatch(/TaskStop|run_in_background|subagent_type/);
+          continue;
+        }
         expect(output, host.name).toContain('Do not set a model\noverride');
         expect(hasBoundedOutsideVoiceWait(output), host.name).toBe(true);
       }
@@ -322,19 +332,17 @@ const GENERATED_WITH_GUIDANCE = [
   'autoplan/sections/design-phase.md',
   'autoplan/sections/eng-phase.md',
   'autoplan/sections/dx-phase.md',
-  // CSO's private startup does not import the shared synchronous-dispatch
-  // guidance and its bounded worker policy is specified in its own skeleton.
   'design-consultation/sections/proposal-and-preview.md',
-  'design-review/SKILL.md',
+  'design-review/sections/outside-voices.md',
   'document-release/sections/release-body.md',
-  'office-hours/SKILL.md',
+  'office-hours/sections/second-opinion.md',
   'office-hours/sections/design-and-handoff.md',
-  'plan-ceo-review/SKILL.md',
+  'plan-ceo-review/sections/review-sections.md',
   'plan-ceo-review/sections/review-sections.md',
   'plan-design-review/SKILL.md',
   'plan-devex-review/sections/review-sections.md',
   'plan-eng-review/sections/review-sections.md',
-  'review/sections/adversarial.md',
+  'review/sections/edge-case-audit.md',
   'ship/sections/adversarial.md',
 ];
 
@@ -372,7 +380,7 @@ function allGeneratedSkillFiles(): string[] {
 
 describe('run_in_background guidance (#2440)', () => {
   test('CEO and autoplan wait for actual reviews when the foreground field is unavailable', () => {
-    const ceo = fs.readFileSync(path.join(ROOT, 'plan-ceo-review/SKILL.md'), 'utf8');
+    const ceo = fs.readFileSync(path.join(ROOT, 'plan-ceo-review/sections/review-sections.md'), 'utf8');
     const dispatch = ceo.split('**Step 1: Dispatch reviewer subagent**')[1]?.split('**Step 2:')[0] ?? '';
     expect(dispatch).toContain("Read Agent's tool definition");
     expect(dispatch).toContain(CEO_FOREGROUND_BRANCH);
@@ -426,7 +434,7 @@ describe('run_in_background guidance (#2440)', () => {
       const content = fs.readFileSync(path.join(ROOT, rel), 'utf-8');
       if (BOUNDED_OUTSIDE_VOICE_SITES.has(rel) && content.includes('Bounded outside-voice wait')) {
         expect(hasBoundedOutsideVoiceWait(content), rel).toBe(true);
-      } else if (rel === 'plan-ceo-review/SKILL.md') {
+      } else if (rel === 'plan-ceo-review/sections/review-sections.md') {
         expect(content).toContain(CEO_FOREGROUND_BRANCH);
       } else expect(hasForegroundGuidance(content), rel).toBe(true);
     }
@@ -507,7 +515,9 @@ describe('run_in_background guidance (#2440)', () => {
   // that lives (flag and all) in another file, not a dispatch spec itself.
   const BACKGROUND_OK: Record<string, string> = {
     'ship/SKILL.md':
-      'skeleton anchors reference the Step 14.5 dispatch by name; the dispatch spec and flag live in sections/documentation.md',
+      'Step 14.5 skeleton pointer references the documentation audit dispatch by name; the dispatch spec and flag live in sections/documentation.md',
+    'ship/sections/release-prep.md':
+      'Step 14.5 intro references the documentation audit dispatch by name; the dispatch spec and flag live in sections/documentation.md',
   };
   test('structural scanner: every generated dispatch imperative carries the flag', () => {
     for (const file of allGeneratedSkillFiles()) {
@@ -515,7 +525,7 @@ describe('run_in_background guidance (#2440)', () => {
       if (BACKGROUND_OK[rel]) continue;
       const content = fs.readFileSync(file, 'utf-8');
       const boundedOutsideVoice = BOUNDED_OUTSIDE_VOICE_SITES.has(rel) && hasBoundedOutsideVoiceWait(content);
-      const ceoForeground = rel === 'plan-ceo-review/SKILL.md' && content.includes(CEO_FOREGROUND_BRANCH);
+      const ceoForeground = rel === 'plan-ceo-review/sections/review-sections.md' && content.includes(CEO_FOREGROUND_BRANCH);
       if (DISPATCH_IMPERATIVE.test(content) && !hasForegroundGuidance(content) && !boundedOutsideVoice && !ceoForeground) {
         throw new Error(
           `${rel} contains an Agent-dispatch imperative (or bare "foreground" prose) but never states ` +

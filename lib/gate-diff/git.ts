@@ -10,9 +10,11 @@
  * `unsupported` files, not zero hunks. Every git call runs with
  * GIT_OPTIONAL_LOCKS=0, no pager, no prompt, a timeout, and `--` before paths.
  */
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from '../spawn-sync';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { defaultBaseBranch, type DefaultBase } from '../default-base';
+import { gitDiffLines } from '../diff-parts';
 import type { CommitInfo, FileDiff, FileStatus, Hunk, Unsupported } from './types';
 
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -46,28 +48,139 @@ export function resolvesToCommit(ref: string, cwd: string): string | null {
   return gitText(['rev-parse', '--verify', '-q', `${ref}^{commit}`], cwd);
 }
 
-/** origin/HEAD's target → `main` → `master` (the gstack-diff-scope chain), as a ref name. */
-export function defaultBase(cwd: string): string {
-  const head = gitText(['symbolic-ref', '-q', 'refs/remotes/origin/HEAD'], cwd);
-  if (head) return head.replace(/^refs\/remotes\//, '');
-  for (const name of ['main', 'master']) {
-    if (resolvesToCommit(name, cwd) || resolvesToCommit(`origin/${name}`, cwd)) return name;
-  }
-  return 'main';
+/**
+ * A ref that could be a branch name: not a sha, not relative or symbolic
+ * (`HEAD~1`, `main^2`, `@{u}`, `HEAD`, `FETCH_HEAD`), not a full `refs/` path.
+ * Only such a ref has a remote-tracking twin (`origin/<ref>`) worth trying, and
+ * only such a ref goes into a fix-line refspec; `origin/HEAD~1` would resolve
+ * to a different commit than the `HEAD~1` the caller named.
+ */
+function isBranchName(ref: string): boolean {
+  return !/^[0-9a-f]{7,64}$/.test(ref) && !/[~^]|@\{/.test(ref) && !/^(?:[A-Z_]*HEAD)$/.test(ref) && !ref.startsWith('refs/');
+}
+
+function remoteNames(cwd: string): string[] {
+  const remotes = (gitText(['remote'], cwd) ?? '').split('\n').filter(Boolean);
+  return remotes.includes('origin') ? ['origin', ...remotes.filter((r) => r !== 'origin')] : remotes;
+}
+
+/**
+ * The default base (lib/default-base.ts, the gstack-diff-scope chain) as a ref
+ * name: a remote's HEAD target as `<remote>/<branch>` unless it names the
+ * checked-out branch, the PR's base, `main`, `master`; the remotes are walked
+ * in resolveBase's order, so the default and the fix line come from the same
+ * remote. With no remote naming one, a local main or master, else `main`.
+ * `skipped` when a remote HEAD named the checked-out branch and nothing past it
+ * resolved: the caller fails closed instead of diffing the branch against itself.
+ */
+export function defaultBase(cwd: string): { ref: string } | { skipped: NonNullable<DefaultBase['skipped']> } {
+  const found = defaultBaseBranch(cwd, remoteNames(cwd));
+  if (found.branch) return { ref: found.remote ? `${found.remote}/${found.branch}` : found.branch };
+  if (found.skipped) return { skipped: found.skipped };
+  return { ref: ['main', 'master'].find((name) => resolvesToCommit(name, cwd)) ?? 'main' };
 }
 
 export function isShallow(cwd: string): boolean {
   return gitText(['rev-parse', '--is-shallow-repository'], cwd) === 'true';
 }
 
-/** The concrete recovery for an unresolvable base: fetch it from the detected remote, unshallowing when needed. */
+/**
+ * The base as a ref that resolves here and, when `head` is given, shares
+ * history with it. A bare branch name resolves to origin's tracking branch
+ * (`refs/remotes/origin/main` for `main`), the base /ship merges against and
+ * the one review-collect's collectLive and review-dispatch read: a stale local
+ * `main` behind it would scan upstream commits the branch only inherited
+ * (#3650, GST-883), so a local branch that differs says how: `behind` it,
+ * `ahead` of it (commits the branch would land unscanned) or `diverged` (GST-462).
+ * Without a related origin twin the related local branch wins over any other
+ * remote, so a fork's branch cannot replace it; it is `fallback` when origin
+ * lacks the branch or shares no history with HEAD (named as `unrelatedRemote`),
+ * and plain with no origin. Another remote's tracking branch is used only when
+ * no related local branch exists. A clone that checked out only the feature
+ * branch has no local `main` (`missing`); a local `main` that shares no
+ * history with HEAD is `unrelated`, so the fix line's fetch into the tracking
+ * ref is a fix and not a loop. Branches are read by their full names
+ * (`refs/heads/`, `refs/remotes/`), so a tag named `main` or `origin/main`
+ * cannot stand in for them, and a remote-qualified name (`upstream/main`) is
+ * taken as given.
+ */
+export function resolveBase(ref: string, cwd: string, head?: string): { ref: string; sha: string; local?: 'missing' | 'unrelated' | 'behind' | 'ahead' | 'diverged' | 'fallback'; unrelatedRemote?: string } | null {
+  const related = (sha: string) => !head || mergeBase(sha, head, cwd) !== null;
+  const direct = () => resolvesToCommit(ref, cwd);
+  if (!isBranchName(ref)) { const sha = direct(); return sha ? { ref, sha } : null; }
+  const qualified = resolvesToCommit(`refs/remotes/` + ref, cwd);
+  if (qualified) return { ref, sha: qualified };
+  const local = resolvesToCommit(`refs/heads/` + ref, cwd);
+  const remotes = remoteNames(cwd);
+  const localRelated = !!local && related(local);
+  const twin = (remote: string) => {
+    const sha = resolvesToCommit(`refs/remotes/` + remote + '/' + ref, cwd);
+    if (!sha || !related(sha)) return null;
+    const tracking = remote + '/' + ref;
+    if (sha === local) return { ref: tracking, sha };
+    if (!local || !localRelated) return { ref: tracking, sha, local: !local ? 'missing' as const : 'unrelated' as const };
+    const fork = mergeBase(local, sha, cwd);
+    return { ref: tracking, sha, local: fork === local ? 'behind' as const : fork === sha ? 'ahead' as const : 'diverged' as const };
+  };
+  const hasOrigin = remotes.includes('origin');
+  const origin = hasOrigin ? twin('origin') : null;
+  if (origin) return origin;
+  const originRef = resolvesToCommit(`refs/remotes/origin/` + ref, cwd);
+  const fallback = hasOrigin ? { local: 'fallback' as const, ...(originRef ? { unrelatedRemote: 'origin/' + ref } : {}) } : {};
+  if (localRelated) return { ref, sha: local!, ...fallback };
+  for (const remote of remotes) {
+    if (remote === 'origin') continue;
+    const other = twin(remote);
+    if (other) return other;
+  }
+  if (local) return { ref, sha: local, ...(remotes.length ? { local: 'fallback' as const, ...(originRef ? { unrelatedRemote: 'origin/' + ref } : {}) } : {}) };
+  const sha = direct();
+  return sha ? { ref, sha } : null;
+}
+
+export type ResolvedBase = NonNullable<ReturnType<typeof resolveBase>>;
+
+/** Why resolveBase read another ref than the name given (`local main is behind origin/main; base is origin/main`); null when the name stood as given. */
+export function baseNote(name: string, base: ResolvedBase): string | null {
+  if (base.local === 'fallback') return `${base.unrelatedRemote ? `${base.unrelatedRemote} shares no history with HEAD` : `no remote-tracking branch for ${name}`}; base is the local ${name}, which may lag its remote`;
+  if (!base.local) return null;
+  return `${{ unrelated: `local ${name} shares no history with HEAD`, missing: `no local branch ${name}`, behind: `local ${name} is behind ${base.ref}`, ahead: `local ${name} is ahead of ${base.ref}`, diverged: `local ${name} has diverged from ${base.ref}` }[base.local]}; base is ${base.ref}`;
+}
+
+/**
+ * A --base argument as the commit a review or ship bin reads (GST-1036): resolveBase against HEAD, so a bare `main`
+ * reads origin/main over a stale local main, with the note on stderr as `<bin>: <note>` when it read another ref than
+ * the name. An unresolvable name comes back as given, so the caller's own git error still names it.
+ */
+export function baseArg(bin: string, name: string, cwd: string): string {
+  const base = resolveBase(name, cwd, 'HEAD');
+  const note = base && baseNote(name, base);
+  if (note) process.stderr.write(`${bin}: ${note}\n`);
+  return base?.sha ?? name;
+}
+
+/** A word for a printed shell line: as is when it is plain, single-quoted otherwise (ref names may hold `;`, `$`, `(`, `{1,2}`). */
+function shellWord(s: string): string {
+  return /^[A-Za-z0-9._\/@^~+:-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * The concrete recovery for an unresolvable base: fetch it from the detected
+ * remote into its remote-tracking ref (which resolveBase then finds; a bare
+ * `git fetch origin main` only updates FETCH_HEAD in a single-branch clone),
+ * unshallowing when needed. The refspec is forced (`+`) so the line also
+ * repairs a tracking ref that exists but shares no history with HEAD. A sha
+ * or a relative ref (`HEAD~1`, `main^2`, `@{u}`) is not a refspec: that gets a
+ * plain fetch (deepened when shallow).
+ */
 export function noBaseFix(ref: string, cwd: string): string {
-  const remotes = (gitText(['remote'], cwd) ?? '').split('\n').filter(Boolean);
+  const remotes = remoteNames(cwd);
   const m = /^([^/]+)\/(.+)$/.exec(ref);
-  const remote = m && remotes.includes(m[1]) ? m[1] : remotes.includes('origin') ? 'origin' : remotes[0] ?? 'origin';
+  const remote = m && remotes.includes(m[1]) ? m[1] : remotes[0] ?? 'origin';
   const branch = m && remotes.includes(m[1]) ? m[2] : ref;
-  if (/^[0-9a-f]{7,64}\^?$/.test(ref) || ref.endsWith('^')) return isShallow(cwd) ? `git fetch --deepen=50 ${remote}` : `git fetch ${remote}`;
-  return isShallow(cwd) ? `git fetch --unshallow ${remote} ${branch}` : `git fetch ${remote} ${branch}`;
+  if (!isBranchName(ref)) return isShallow(cwd) ? `git fetch --deepen=50 ${shellWord(remote)}` : `git fetch ${shellWord(remote)}`;
+  const refspec = shellWord(`+${branch}:refs/remotes/${remote}/${branch}`);
+  return isShallow(cwd) ? `git fetch --unshallow ${shellWord(remote)} ${refspec}` : `git fetch ${shellWord(remote)} ${refspec}`;
 }
 
 export function mergeBase(a: string, b: string, cwd: string): string | null {
@@ -76,17 +189,6 @@ export function mergeBase(a: string, b: string, cwd: string): string | null {
 
 export function headSha(cwd: string): string | null {
   return gitText(['rev-parse', '--verify', '-q', 'HEAD^{commit}'], cwd);
-}
-
-/** Working-tree content fingerprint from the sibling gstack-wtree helper; null when unavailable. */
-export function wtreeFingerprint(binDir: string, cwd: string): string | null {
-  try {
-    const r = spawnSync(path.join(binDir, 'gstack-wtree'), [], { cwd, encoding: 'utf-8', timeout: 60_000, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
-    const out = (r.stdout || '').trim();
-    return r.status === 0 && /^[0-9a-f]{40,64}$/.test(out) ? out : null;
-  } catch {
-    return null;
-  }
 }
 
 /** C-style unquote of a git path (`"a\\tb"`), including octal UTF-8 bytes. */
@@ -111,13 +213,14 @@ export function unquoteGitPath(p: string): string {
   return Buffer.from(bytes).toString('utf-8');
 }
 
+/** A ---/+++ path; the caller drops the tab git appends after an unquoted name holding a space. */
 function stripPrefix(p: string, prefix: 'a/' | 'b/'): string {
   const u = unquoteGitPath(p);
   return u.startsWith(prefix) ? u.slice(2) : u;
 }
 
 /** Split `diff --git a/x b/y` into (x, y); equal paths resolve exactly, renames with spaces fall back to the middle ` b/`. */
-function splitDiffGitLine(rest: string): [string, string] {
+export function splitDiffGitLine(rest: string): [string, string] {
   if (rest.startsWith('"')) {
     const m = /^("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$/.exec(rest);
     if (m) return [stripPrefix(m[1], 'a/'), stripPrefix(m[2], 'b/')];
@@ -183,8 +286,8 @@ function sectionToFile(sec: Section): FileDiff {
     else if (h.startsWith('copy to ')) { newPath = unquoteGitPath(h.slice(8)); status = 'copied'; }
     else if (h.startsWith('new file mode')) status = 'added';
     else if (h.startsWith('deleted file mode')) status = 'deleted';
-    else if (h.startsWith('--- ') && !h.startsWith('--- /dev/null')) oldPath = stripPrefix(h.slice(4), 'a/');
-    else if (h.startsWith('+++ ') && !h.startsWith('+++ /dev/null')) newPath = stripPrefix(h.slice(4), 'b/');
+    else if (h.startsWith('--- ') && !h.startsWith('--- /dev/null')) oldPath = stripPrefix(h.slice(4).replace(/\t$/, ''), 'a/');
+    else if (h.startsWith('+++ ') && !h.startsWith('+++ /dev/null')) newPath = stripPrefix(h.slice(4).replace(/\t$/, ''), 'b/');
     if (/\b120000\b/.test(h) && /mode/.test(h)) unsupported = 'symlink';
     if (/^index [0-9a-f]+\.\.[0-9a-f]+ 160000$/.test(h) || /\b160000\b/.test(h) && /mode/.test(h)) unsupported = 'submodule';
     if (h.startsWith('Binary files ')) unsupported = unsupported ?? 'binary';
@@ -205,15 +308,75 @@ export function parseUnifiedDiff(text: string): FileDiff[] {
   return splitSections(text).map(sectionToFile);
 }
 
-function decode(buf: Buffer): string {
-  return new TextDecoder('utf-8', { fatal: false }).decode(buf);
+function streamGitDiff(args: string[], cwd: string, onFile: (file: FileDiff) => void, timeoutMs = 120_000): void {
+  let cur: Section | null = null;
+  let inBody = false;
+  const r = gitDiffLines(
+    ['-c', 'core.quotePath=false', '--no-pager', ...args],
+    { cwd, timeout: timeoutMs, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' } },
+    (line) => {
+      if (line.startsWith('diff --git ')) {
+        if (cur) onFile(sectionToFile(cur));
+        cur = { headers: [line], body: [] };
+        inBody = false;
+        return;
+      }
+      if (!cur) return;
+      if (!inBody && line.startsWith('@@')) inBody = true;
+      if (inBody) cur.body.push(line);
+      else cur.headers.push(line);
+    },
+  );
+  if (!r.ok) throw new Error(`git diff failed: ${r.why}`);
+  if (cur) onFile(sectionToFile(cur));
+}
+
+function diffPaths(rangeArgs: string[], cwd: string): string[] {
+  const r = runGit(['diff', '-M', '--name-status', '-z', ...rangeArgs, '--'], cwd);
+  if (r.status !== 0) throw new Error(`git diff failed: ${r.stderr.trim() || `exit ${r.status}`}`);
+  const parts = r.stdout.toString('utf-8').split('\0');
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; ) {
+    const st = parts[i++];
+    if (!st) break;
+    const p1 = parts[i++];
+    if (p1) out.push(p1);
+    if (st.startsWith('R') || st.startsWith('C')) {
+      const p2 = parts[i++];
+      if (p2) out.push(p2);
+    }
+  }
+  return out;
+}
+
+export function diffRangePaths(fromSha: string, toSha: string, cwd: string): string[] {
+  return diffPaths([fromSha, toSha], cwd);
+}
+
+export function diffRangeStream(fromSha: string, toSha: string, cwd: string, onFile: (file: FileDiff) => void): void {
+  streamGitDiff([...DIFF_FLAGS, fromSha, toSha, '--'], cwd, onFile);
+}
+
+/** fromSha → toSha from commit objects alone, never the working tree (with rename detection). */
+export function diffRange(fromSha: string, toSha: string, cwd: string): FileDiff[] {
+  const files: FileDiff[] = [];
+  diffRangeStream(fromSha, toSha, cwd, (f) => files.push(f));
+  return files;
+}
+
+export function diffWorkingTreePaths(mergeBaseSha: string, cwd: string): string[] {
+  return diffPaths([mergeBaseSha], cwd);
+}
+
+export function diffWorkingTreeStream(mergeBaseSha: string, cwd: string, onFile: (file: FileDiff) => void): void {
+  streamGitDiff([...DIFF_FLAGS, mergeBaseSha, '--'], cwd, onFile);
 }
 
 /** merge-base → working tree (tracked changes, staged and unstaged, with rename detection). */
 export function diffWorkingTree(mergeBaseSha: string, cwd: string): FileDiff[] {
-  const r = runGit([...DIFF_FLAGS, mergeBaseSha, '--'], cwd);
-  if (r.status !== 0) throw new Error(`git diff failed: ${r.stderr.trim() || `exit ${r.status}`}`);
-  return parseUnifiedDiff(decode(r.stdout));
+  const files: FileDiff[] = [];
+  diffWorkingTreeStream(mergeBaseSha, cwd, (f) => files.push(f));
+  return files;
 }
 
 /**
@@ -230,13 +393,23 @@ export function firstParent(sha: string, cwd: string): string | null {
   return resolvesToCommit(parent, cwd);
 }
 
-/** One commit's first-parent delta (root commits diff against the empty tree). Throws when the parent is missing. */
-export function diffCommit(sha: string, cwd: string): FileDiff[] {
+export function diffCommitPaths(sha: string, cwd: string): string[] {
   const parent = firstParent(sha, cwd);
   if (!parent) throw new Error(`first parent of ${sha} is not present (shallow history); fix: ${noBaseFix(`${sha}^`, cwd)}`);
-  const r = runGit([...DIFF_FLAGS, parent, sha, '--'], cwd);
-  if (r.status !== 0) throw new Error(`git diff failed: ${r.stderr.trim() || `exit ${r.status}`}`);
-  return parseUnifiedDiff(decode(r.stdout));
+  return diffPaths([parent, sha], cwd);
+}
+
+export function diffCommitStream(sha: string, cwd: string, onFile: (file: FileDiff) => void): void {
+  const parent = firstParent(sha, cwd);
+  if (!parent) throw new Error(`first parent of ${sha} is not present (shallow history); fix: ${noBaseFix(`${sha}^`, cwd)}`);
+  streamGitDiff([...DIFF_FLAGS, parent, sha, '--'], cwd, onFile);
+}
+
+/** One commit's first-parent delta (root commits diff against the empty tree). Throws when the parent is missing. */
+export function diffCommit(sha: string, cwd: string): FileDiff[] {
+  const files: FileDiff[] = [];
+  diffCommitStream(sha, cwd, (f) => files.push(f));
+  return files;
 }
 
 export function untrackedPaths(cwd: string): string[] {
@@ -280,8 +453,9 @@ export function untrackedAsAdded(cwd: string, root: string): FileDiff[] {
   return out;
 }
 
-export function commitsInRange(fromExclusive: string, toInclusive: string, cwd: string): CommitInfo[] {
+export function commitsInRange(fromExclusive: string, toInclusive: string, cwd: string, strict = false): CommitInfo[] {
   const r = runGit(['log', '--format=%H%x00%B%x00', `${fromExclusive}..${toInclusive}`, '--'], cwd);
+  if (r.status !== 0 && strict) throw new Error(`git log failed: ${r.stderr.toString().trim() || `exit ${r.status}`}`);
   if (r.status !== 0) return [];
   const parts = r.stdout.toString('utf-8').split('\0');
   const out: CommitInfo[] = [];

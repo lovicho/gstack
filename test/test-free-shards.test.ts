@@ -14,10 +14,14 @@ import {
   runFreeShard,
   FreeRunReporter,
   buildRunEpilogue,
+  failureExcerpt,
   FREE_TEST_TIMEOUT_MS,
   DEFAULT_WALL_TIMEOUT_MS,
   PER_FILE_WALL_MS,
   wallTimeoutForShard,
+  FLAKY_RETRY_CAP,
+  recordingWallTimeoutMs,
+  parseCliOptions,
   KNOWN_WINDOWS_INCOMPATIBLE,
   TEST_ROOTS,
   TREE_MUTATING,
@@ -26,6 +30,9 @@ import {
   loadFreeTestDurations,
   packShardsByDuration,
   wallTimeoutForPackedShard,
+  ciShardJobTimeoutMinutes,
+  ciPlanMatrix,
+  MAX_CI_JOB_TIMEOUT_MINUTES,
   createFreeCiPlan,
   validateFreeCiPlan,
   verifyFreeCiResults,
@@ -193,7 +200,7 @@ describe('test-free-shards: exclusive host-state phase', () => {
     let child: ReturnType<typeof Bun.spawn> | undefined;
     let watchdog: ReturnType<typeof setTimeout> | undefined;
     try {
-      for (const file of ['scripts/test-free-shards.ts', 'scripts/test-strict-output.ts', 'scripts/lib/shard-engine.ts', 'scripts/lib/free-home-guard.ts', 'scripts/lib/free-ci-health.ts', 'scripts/lib/windows-curation.ts', 'lib/state-root.ts',
+      for (const file of ['scripts/test-free-shards.ts', 'scripts/test-strict-output.ts', 'scripts/lib/shard-engine.ts', 'scripts/lib/free-home-guard.ts', 'scripts/lib/free-ci-health.ts', 'scripts/lib/windows-curation.ts', 'scripts/lib/shard-jobs.ts', 'lib/state-root.ts', 'lib/fixture-marker.ts',
         'test/helpers/paid-test-set.ts', 'test/helpers/touchfiles.ts', 'test/helpers/touchfiles-data.ts', 'test/helpers/test-selection.ts']) {
         const target = path.join(directory, file);
         fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -270,6 +277,12 @@ describe('test-free-shards: exclusive host-state phase', () => {
         expect(counts).toEqual(mode === 'retry-reader' ? [2, 1, 1] : mode === 'retry-exclusive' ? [1, 1, 2] : [1, 1, 1]);
         if (mode.startsWith('retry-')) {
           expect(output).toContain('FLAKY-PASS');
+          expect(output).toContain('      Expected: 2');
+          const [flake] = fs.readFileSync(path.join(directory, 'flakes.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+          expect(flake.file).toBe(selected[mode === 'retry-reader' ? 0 : 2]);
+          expect(flake.tests).toHaveLength(1);
+          expect(flake.tests[0].name).toBe('selected fixture');
+          expect(flake.tests[0].excerpt.slice(0, 3)).toEqual(['error: expect(received).toBe(expected)', 'Expected: 2', 'Received: 1']);
           expect(events[6]).toEqual({ file: selected[mode === 'retry-reader' ? 0 : 2], event: 'start' });
         } else if (mode === 'truncated-exclusive') {
           expect(output).toContain('flaky-retry skipped');
@@ -378,7 +391,6 @@ describe('test-free-shards: Windows curation', () => {
     // These replay real callbacks with injected subprocess/SDK boundaries.
     // Fixture-only bin paths must not hide the native PATH/supervision checks.
     expect(result.safe).toContain('test/setup-gbrain-remote-caller.test.ts');
-    expect(result.safe).toContain('test/cso-windows-build-contract.test.ts');
     // Sanity: at least one excluded entry, since we know test/ship-version-sync.test.ts uses /bin/bash
     expect(result.excluded.length).toBeGreaterThan(0);
     // Every excluded entry has a non-empty reason
@@ -408,21 +420,6 @@ describe('test-free-shards: Windows curation', () => {
     for (const { reason } of result.excluded) expect(reason).toMatch(/Linux inotify|POSIX signal/);
   });
 
-  test('excludes POSIX CSO helper suites while retaining portable image metadata coverage', () => {
-    const posixOnly = [
-      'test/cso-preparation-adversarial.test.ts',
-      'test/cso-preparation-container.test.ts',
-      'test/cso-preparation-executor.test.ts',
-      'test/cso-scanner-cli.test.ts',
-      'test/cso-verification-cleanup.test.ts',
-      'test/cso-witness.test.ts',
-    ];
-    const portable = ['test/cso-image-provisioning.test.ts', 'test/cso-public-ghcr.test.ts'];
-    const result = curateWindowsSafe([...posixOnly, ...portable], ROOT);
-    expect(result.safe).toEqual(portable);
-    expect(result.excluded.map(({ file }) => file).sort()).toEqual(posixOnly.sort());
-    for (const { reason } of result.excluded) expect(reason).toMatch(/Linux|POSIX|Windows/);
-  });
 });
 
 describe('test-free-shards: sharding', () => {
@@ -824,6 +821,38 @@ describe('test-free-shards: output contract (log capture, quiet console, failure
     expect(lines.some((l) => l.includes('2 planned file(s) produced no output'))).toBe(true);
   });
 
+  // Windows run 39448730953 attempt 1, windows-free-shard (6): the team-init PowerShell case as bun printed it.
+  test('a failure keeps the assertion bun printed before its (fail) line, and the epilogue shows it', () => {
+    const reporter = new FreeRunReporter(['test/team-init-hook-shell-neutral.test.ts']);
+    reporter.write([
+      '::group::test\\team-init-hook-shell-neutral.test.ts:',
+      '(pass) required team hook: shell-neutral registration > through the default shell: deny with exit 2 when no install resolves, {} when one does [211.85ms]',
+      'killed 1 dangling process',
+      '66 |       const denied = runner(hookEnv({ HOME: home, USERPROFILE: home }));',
+      '67 |       expect(denied.status).toBe(denyStatus);',
+      '                                 ^',
+      'error: expect(received).toBe(expected)',
+      '',
+      'Expected: 1',
+      'Received: null',
+      '',
+      '      at <anonymous> (D:\\a\\gstack\\gstack\\test\\team-init-hook-shell-neutral.test.ts:67:29)',
+      '',
+      '::error file=test\\team-init-hook-shell-neutral.test.ts,line=67,col=29,title=error: expect(received).toBe(expected)::Expected: 1',
+      '(fail) required team hook: shell-neutral registration > through PowerShell: deny with exit 2 when no install resolves, {} when one does [30108.20ms]',
+      '  ^ this test timed out after 30000ms.',
+      '',
+    ].join('\n'), 'stderr');
+    reporter.end();
+    const [failure] = reporter.report().failures;
+    expect(failure.excerpt).toEqual(['error: expect(received).toBe(expected)', 'Expected: 1', 'Received: null',
+      '      at <anonymous> (D:\\a\\gstack\\gstack\\test\\team-init-hook-shell-neutral.test.ts:67:29)']);
+    const lines = buildRunEpilogue('failed', reporter.report(), 30_000, '/tmp/x.log');
+    expect(lines).toContain('      Received: null');
+    expect(failureExcerpt(['noise', 'one', 'two', 'three'])).toEqual(['one', 'two', 'three']);
+    expect(failureExcerpt(['error: x'.padEnd(300, 'y'), ...Array.from({ length: 10 }, (_, i) => 'line ' + i)])).toHaveLength(8);
+  });
+
   test('duplicate fail lines dedupe; pre-header failures are labeled unattributed', () => {
     const reporter = new FreeRunReporter(['test/a.test.ts']);
     reporter.write(`${failLine('early unattributed')}\n`, 'stderr');
@@ -940,6 +969,11 @@ describe('test-free-shards: wall-timeout scaling', () => {
   test('an explicit base above the scaled value wins', () => {
     expect(wallTimeoutForShard(10, 10 * 60_000)).toBe(10 * 60_000);
   });
+
+  test('--record-durations times each file under the one-file default unless --wall-timeout is explicit', () => {
+    expect(recordingWallTimeoutMs(parseCliOptions(['--record-durations']))).toBe(wallTimeoutForShard(1));
+    expect(recordingWallTimeoutMs(parseCliOptions(['--record-durations', '--wall-timeout', '1200']))).toBe(1_200_000);
+  });
 });
 
 
@@ -1054,5 +1088,86 @@ describe('test-free-shards: duration-aware packing (full-suite LPT)', () => {
     expect(wallTimeoutForPackedShard(242_000, WALL_BASE_MS, 253)).toBe(253 * 5_000);
     // When the prediction is the larger bound, it still wins.
     expect(wallTimeoutForPackedShard(600_000, WALL_BASE_MS, 10)).toBe(1_800_000);
+  });
+
+  test('a shard\'s job timeout is its runner wall plus the flaky-retry wall plus setup, rounded up (#3850)', () => {
+    // 750 s predicted -> 2250 s wall, + 360 s retry, + 300 s setup = 2910 s -> 49 min.
+    expect(ciShardJobTimeoutMinutes({ shard: 1, files: ['a'], predictedMs: 750_000 }, 300)).toBe(49);
+    // A tiny shard still covers the 6-minute base wall and the retry pass.
+    expect(ciShardJobTimeoutMinutes({ shard: 2, files: ['a'], predictedMs: 1_000 }, 60)).toBe(13);
+  });
+
+  test('a shard that would need a job over the cap fails the plan instead of being truncated', () => {
+    const predictedMs = MAX_CI_JOB_TIMEOUT_MINUTES * 60_000 / 3;
+    expect(() => ciShardJobTimeoutMinutes({ shard: 4, files: ['a'], predictedMs }, 300)).toThrow(/FREE_JOB_TIMEOUT_OVER_CAP: CI shard 4 needs a 101-minute job/);
+  });
+
+  test('the matrix carries per-shard timeouts only when the plan is given a setup margin', () => {
+    const plan = createFreeCiPlan(['a.test.ts', 'b.test.ts'], 2, { 'a.test.ts': 750_000, 'b.test.ts': 1_000 }, 'rev');
+    expect(ciPlanMatrix(plan)).toEqual({ shard: [1, 2] });
+    expect(ciPlanMatrix(plan, 300)).toEqual({ include: [{ shard: 1, timeout_minutes: 49 }, { shard: 2, timeout_minutes: 17 }] });
+  });
+
+  test('unseeded files never push a shard past the job cap; their packed share is cut to fit (GST-2193)', () => {
+    // A stale seed packs every unseeded file at the seed's 99th percentile. On
+    // 2026-11-09 196 unseeded files put each shard at 77 of the 90-minute cap,
+    // and about 60 more would have failed every PR's plan. Recorded durations
+    // keep their full weight; only the unseeded estimate gives way.
+    const durations: Record<string, number> = { 'test/slow.test.ts': 1_200_000 };
+    for (let i = 0; i < 99; i += 1) durations[`test/s${i}.test.ts`] = 1_000;
+    const files = [...Object.keys(durations), 'test/new-a.test.ts', 'test/new-b.test.ts'];
+    expect(() => ciPlanMatrix(createFreeCiPlan(files, 1, durations, 'rev'), 300)).toThrow(/FREE_JOB_TIMEOUT_OVER_CAP/);
+    const plan = createFreeCiPlan(files, 1, durations, 'rev', 1, 300);
+    validateFreeCiPlan(plan, files, 'rev');
+    expect(plan.shards[0].files).toEqual([...files].sort());
+    expect(ciPlanMatrix(plan, 300)).toEqual({ include: [{ shard: 1, timeout_minutes: MAX_CI_JOB_TIMEOUT_MINUTES }] });
+    const neededMs = wallTimeoutForPackedShard(plan.shards[0].predictedMs, WALL_BASE_MS, files.length) + wallTimeoutForShard(FLAKY_RETRY_CAP) + 300_000;
+    expect(neededMs).toBeLessThanOrEqual(MAX_CI_JOB_TIMEOUT_MINUTES * 60_000);
+    expect(plan.shards[0].predictedMs).toBeGreaterThanOrEqual(1_299_000);
+  });
+
+  test('a plan under the job cap is unchanged by the unseeded cap (GST-2193 hold)', () => {
+    const seeded = { 'test/a.test.ts': 750_000, 'test/b.test.ts': 1_000 };
+    const plain = createFreeCiPlan(Object.keys(seeded), 2, seeded, 'rev');
+    expect(createFreeCiPlan(Object.keys(seeded), 2, seeded, 'rev', 1, 300)).toEqual(plain);
+    expect(ciPlanMatrix(plain, 300)).toEqual({ include: [{ shard: 1, timeout_minutes: 49 }, { shard: 2, timeout_minutes: 17 }] });
+    const partly = { 'test/a.test.ts': 600_000 };
+    const files = ['test/a.test.ts', 'test/b.test.ts'];
+    const plainPartly = createFreeCiPlan(files, 1, partly, 'rev');
+    expect(plainPartly.shards[0].predictedMs).toBe(1_200_000);
+    expect(createFreeCiPlan(files, 1, partly, 'rev', 1, 300)).toEqual(plainPartly);
+    expect(ciPlanMatrix(plainPartly, 300)).toEqual({ include: [{ shard: 1, timeout_minutes: 71 }] });
+  });
+
+  test('recorded durations over the job cap still fail the plan; only the unseeded share is cut (GST-2193 hold)', () => {
+    const durations = { 'test/slow.test.ts': 1_700_000, 'test/b.test.ts': 99_000 };
+    const plan = createFreeCiPlan([...Object.keys(durations), 'test/new.test.ts'], 1, durations, 'rev', 1, 300);
+    expect(plan.shards[0].predictedMs).toBe(1_799_000 + 1_700_000);
+    expect(() => ciPlanMatrix(plan, 300)).toThrow(/FREE_JOB_TIMEOUT_OVER_CAP: CI shard 1/);
+  });
+
+  test('--ci-plan with a stale seed keeps every job under the cap instead of failing the plan (GST-2193)', () => {
+    const committed = loadFreeTestDurations() ?? {};
+    const kept = Object.keys(committed).sort().filter((_, index) => index % 4 === 0);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'free-seed-stale-'));
+    try {
+      const seedPath = path.join(dir, 'seed.json');
+      fs.writeFileSync(seedPath, JSON.stringify({ version: 1, durations: Object.fromEntries(kept.map(file => [file, committed[file]])) }));
+      const planned = Bun.spawnSync([process.execPath, path.join(ROOT, 'scripts/test-free-shards.ts'), '--ci-plan', path.join(dir, 'plan.json'),
+        '--shards', '10', '--shard-jobs', '4', '--job-setup-seconds', '300'], { env: { ...process.env, GSTACK_FREE_TEST_DURATIONS: seedPath }, timeout: 10_000 });
+      expect(planned.exitCode, planned.stderr.toString()).toBe(0);
+      const matrix = JSON.parse(planned.stdout.toString()) as { include: Array<{ timeout_minutes: number }> };
+      expect(matrix.include.length).toBeGreaterThan(0);
+      expect(matrix.include.every(entry => entry.timeout_minutes <= MAX_CI_JOB_TIMEOUT_MINUTES)).toBe(true);
+      expect(planned.stderr.toString()).toMatch(/WARNING: \d+ free test files have no recorded duration/);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test('--job-setup-seconds is a --ci-plan flag with whole seconds from 1 to 3600', () => {
+    expect(parseCliOptions(['--ci-plan', 'p.json', '--job-setup-seconds', '300']).jobSetupSeconds).toBe(300);
+    expect(() => parseCliOptions(['--shards', '2', '--job-setup-seconds', '300'])).toThrow('--job-setup-seconds applies only to --ci-plan');
+    for (const bad of ['0', '3601', '1.5', 'x']) {
+      expect(() => parseCliOptions(['--ci-plan', 'p.json', '--job-setup-seconds', bad])).toThrow('--job-setup-seconds needs a whole number of seconds from 1 to 3600');
+    }
   });
 });

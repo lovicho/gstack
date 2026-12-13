@@ -1,7 +1,7 @@
 ---
 name: gstack-upgrade
 version: 1.1.0
-description: Upgrade gstack to the latest version.
+description: "Upgrade gstack to the latest version. Use for: upgrade gstack, update gstack version. (gstack)"
 triggers:
   - upgrade gstack
   - update gstack version
@@ -15,22 +15,11 @@ allowed-tools:
 <!-- AUTO-GENERATED from SKILL.md.tmpl — do not edit directly -->
 <!-- Regenerate: bun run gen:skill-docs -->
 
-
-## When to invoke this skill
-
-Detects global vs vendored install,
-runs the upgrade, and shows what's new. Use when asked to "upgrade gstack",
-"update gstack", or "get latest version".
-
-Voice triggers (speech-to-text aliases): "upgrade the tools", "update the tools", "gee stack upgrade", "g stack upgrade".
-
 # /gstack-upgrade
-
-Upgrade gstack to the latest version and show what's new.
 
 ## Inline upgrade flow
 
-This section is referenced by all skill preambles when they detect `UPGRADE_AVAILABLE`.
+Referenced by skill preambles when they detect `UPGRADE_AVAILABLE`.
 
 ### Step 1: Ask the user (or auto-upgrade)
 
@@ -46,6 +35,7 @@ echo "AUTO_UPGRADE=$_AUTO"
 
 **Otherwise**, use AskUserQuestion:
 - Question: "gstack **v{new}** is available (you're on v{old}). Upgrade now?"
+  Four fields (`UPGRADE_AVAILABLE <old> <old>+<n> <sha>`, main moved): ask "gstack main is **{n} commit(s)** past v{old} (at {sha}). Upgrade now?"
 - Options: ["Yes, upgrade now", "Always keep me up to date", "Not now", "Never ask again"]
 
 **If "Yes, upgrade now":** Proceed to Step 2.
@@ -60,7 +50,8 @@ Tell user: "Auto-upgrade enabled. Future updates will install automatically." Th
 ```bash
 GSTACK_STATE_ROOT=$(~/.claude/skills/gstack/bin/gstack-paths --get GSTACK_STATE_ROOT); : "${GSTACK_STATE_ROOT:?gstack-paths failed; reinstall with ./setup or /gstack-upgrade}"
 _SNOOZE_FILE="$GSTACK_STATE_ROOT/update-snoozed"
-_REMOTE_VER="{new}"
+_UPGRADE_LINE="{line}"
+_REMOTE_VER=$(printf '%s\n' "$_UPGRADE_LINE" | awk '{print (NF >= 4 ? $(4) : $(3))}')
 _CUR_LEVEL=0
 if [ -f "$_SNOOZE_FILE" ]; then
   _SNOOZED_VER=$(awk '{print $(1)}' "$_SNOOZE_FILE")
@@ -73,7 +64,7 @@ _NEW_LEVEL=$((_CUR_LEVEL + 1))
 [ "$_NEW_LEVEL" -gt 3 ] && _NEW_LEVEL=3
 echo "$_REMOTE_VER $_NEW_LEVEL $(date +%s)" > "$_SNOOZE_FILE"
 ```
-Note: `{new}` is the remote version from the `UPGRADE_AVAILABLE` output — substitute it from the update check result.
+Note: `{line}` is the whole `UPGRADE_AVAILABLE` line, exactly as printed; the snippet picks the field `gstack-update-check` reads.
 
 Tell user the snooze duration: "Next reminder in 24h" (or 48h or 1 week, depending on level). Tip: "Set `auto_upgrade: true` in `~/.gstack/config.yaml` for automatic upgrades."
 
@@ -118,7 +109,7 @@ echo "Install type: $INSTALL_TYPE at $INSTALL_DIR"
 ```
 
 The install type and the absolute directory printed above are used in all subsequent steps.
-Carry `INSTALL_TYPE`, `INSTALL_DIR`, `OLD_VERSION`, and later `NEW_VERSION` forward explicitly: tool calls may run in fresh shells, so start each later block by assigning them from the captured output (for example `INSTALL_DIR=/abs/path/printed/above`). Do not rely on a prior call's working directory or shell variables. Every block that changes files first checks `INSTALL_DIR` and stops before any git command when it is unset, empty, missing, unreadable, or not gstack's own checkout.
+Carry `INSTALL_TYPE`, `INSTALL_DIR`, `OLD_VERSION`, and later `UPSTREAM_REF` and `NEW_VERSION` forward explicitly: tool calls may run in fresh shells, so start each later block by assigning them from the captured output (for example `INSTALL_DIR=/abs/path/printed/above`). Do not rely on a prior call's working directory or shell variables. Every block that changes files first checks `INSTALL_DIR` and stops before any git command when it is unset, empty, missing, unreadable, or not gstack's own checkout.
 
 ### Step 3: Save old version
 
@@ -135,26 +126,33 @@ Use the install type and directory detected in Step 2:
 
 **For git installs** (global-git, local-git):
 
-Fast-forward first — the same policy the session-update auto-upgrade
-uses. `--autostash` carries local edits over the pull; render-footprint dirt
-is discarded first because it is regenerable and poisons stashes:
+Fast-forward first, through `bin/gstack-ff-update`, the same code the
+session-update auto-upgrade uses: local edits that merge cleanly ride over the
+update, and an edit that conflicts (or a staged change, or an unmerged file)
+is saved in a rescue ref instead of being left as conflict markers:
 ```bash
 cd -- "${INSTALL_DIR:?INSTALL_DIR is not set: re-run Step 2 and substitute the printed path}" || exit 1
 { [ -f VERSION ] && [ -f setup ] && [ -f bin/gstack-config ] && _p=$(git rev-parse --show-prefix 2>/dev/null) && [ -z "$_p" ] && [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; } || { echo "ERROR: $INSTALL_DIR is not a gstack checkout; nothing was changed. Re-run Step 2." >&2; exit 1; }
-# Discard render-footprint dirt: older gbrain-enabled installs rendered
-# generated SKILL.md / sections files IN PLACE. They are regenerable (setup
-# re-renders to ~/.gstack/render), so discarding is lossless.
-git checkout -- 'SKILL.md' '*/SKILL.md' '*/sections/*.md' 2>/dev/null || true
 git fetch origin
-# Same pre-advance check as the auto-updater: the incoming release's Bun floor.
-HOLD=$(. bin/gstack-bun-version.sh 2>/dev/null && gstack_bun_incoming_hold . origin/main) && { echo "BUN_TOO_OLD: $HOLD; nothing was changed" >&2; exit 1; }
+# Channel ref (docs/releases.md): origin/stable for a team install, else origin/main
+_CH=$(bash bin/gstack-update-channel.sh --fetch-ref 2>&1) || _CH=origin/main
+echo "$_CH"; UPSTREAM_REF=$(printf '%s\n' "$_CH" | tail -1)
+echo "UPSTREAM_REF=${UPSTREAM_REF:=origin/main}"
+# Same pre-advance check as the auto-updater: the incoming release's Bun floor,
+# judged by bash whatever this tool shell is (zsh does not word-split).
+HOLD=$(UPSTREAM_REF="$UPSTREAM_REF" bash -c '. bin/gstack-bun-version.sh && gstack_bun_incoming_hold . "$UPSTREAM_REF"' 2>/dev/null) && { case "$HOLD" in bun-version-unreadable*) echo "BUN_VERSION_UNREADABLE: $HOLD; nothing was changed" >&2 ;; *) echo "BUN_TOO_OLD: $HOLD; nothing was changed" >&2 ;; esac; exit 1; }
 PRE_UPGRADE_COMMIT=$(git rev-parse HEAD)
 echo "PRE_UPGRADE_COMMIT=$PRE_UPGRADE_COMMIT"
-if git pull --ff-only --autostash origin main; then
-  if ./setup --refresh-registered; then echo "FF_OK"; else echo "SETUP_FAILED: git update succeeded; stop and inspect setup output (previous commit: $PRE_UPGRADE_COMMIT)" >&2; exit 1; fi
-else
-  echo "FF_REFUSED"
-fi
+# Past the release (by ancestry, or by VERSION in a depth-1 clone): wait for stable; nothing moves back.
+if [ "$UPSTREAM_REF" = origin/stable ] && [ "$(git rev-parse origin/stable)" != "$PRE_UPGRADE_COMMIT" ] && ! git merge-base --is-ancestor HEAD origin/stable 2>/dev/null \
+  && { git merge-base --is-ancestor origin/stable HEAD 2>/dev/null || [ "$(printf '%s\n%s\n' "$(git show origin/stable:VERSION)" "$(cat VERSION)" | sort -V | tail -1)" = "$(cat VERSION)" ]; }; then echo "AHEAD_OF_STABLE"; exit 0; fi
+FF=$(bash bin/gstack-ff-update . "$UPSTREAM_REF"); FF_RC=$?
+echo "$FF"
+case "$FF_RC" in
+  0) if ./setup --refresh-registered; then echo "FF_OK"; else echo "SETUP_FAILED: git update succeeded; stop and inspect setup output (previous commit: $PRE_UPGRADE_COMMIT)" >&2; exit 1; fi ;;
+  4) echo "FF_REFUSED" ;;
+  *) echo "FF_STOPPED: $FF" >&2; exit 1 ;;
+esac
 ```
 
 Setup's `--refresh-registered` refreshes every install this checkout
@@ -165,15 +163,27 @@ its retry command and never say every host was refreshed. A `skipped` row
 belongs to another checkout or project; pass on its command, do not run it.
 
 If the output ends with `FF_OK`, the upgrade is done — skip the fallback
-below entirely.
+below entirely. When the line before it reads
+`rescued <old> <new> refs/gstack/rescue/<oid> unmerged=<0|1>`, tell the user
+their conflicting local edits were saved there and relay the `Inspect`,
+`Export` and `Delete` commands the script printed (export into a scratch
+checkout with `git apply -3`, never `stash apply` in the install;
+`unmerged=1` means the rescue needs manual resolution).
+On `FF_STOPPED`, STOP and relay the reason: nothing was changed.
+On `AHEAD_OF_STABLE`, STOP: the checkout is already past the latest stable release, so nothing changes until the next cut (`gstack-config set update_channel main` follows every merge). On a `fetching origin/stable failed` line above, STOP and relay it; nothing was changed.
+`ff-busy` means another gstack update is running (retry in a minute);
+`autostash-unrecoverable` names what is in the way (an untracked file the
+release adds, or another git command); `index-unreadable` means the checkout's
+index is damaged.
 On `BUN_TOO_OLD`, STOP: tell the user to run `bun upgrade`, then /gstack-upgrade again.
-On `SETUP_FAILED`, STOP; keep user changes and report the recovery commit. There is no `.bak` on the git path. Do not enter the divergence fallback merely because setup failed. Enter it only on `FF_REFUSED`, after inspecting the pull error; network/auth failures stop for repair, not reset.
+On `BUN_VERSION_UNREADABLE`, STOP: `bun --version` did not print a version gstack can read, so `bun upgrade` may not run either; tell the user to reinstall Bun from https://bun.sh (`curl -fsSL https://bun.sh/install | bash` in Git Bash or a macOS/Linux terminal), check that `bun --version` prints a version such as 1.4.2, then run /gstack-upgrade again (docs/troubleshooting.md#bun-version-unreadable).
+On `SETUP_FAILED`, STOP; keep user changes and report the recovery commit. There is no `.bak` on the git path. Do not enter the divergence fallback merely because setup failed. Enter it only on `FF_REFUSED` (local commits or a diverged history); network/auth failures stop for repair, not reset.
 
 **Fallback (ff-only refused — local commits or divergence).** `git reset
 --hard` DESTROYS things: a clean tree with unpushed local commits still loses
 those commits. Gate it:
 
-1. Run `git status --porcelain` and `git rev-list origin/main..HEAD --oneline`
+1. Run `git status --porcelain` and `git rev-list "${UPSTREAM_REF:?}"..HEAD --oneline`
    in `$INSTALL_DIR`.
 2. If BOTH are empty, the reset is provably safe — run the fallback block
    below without asking.
@@ -187,8 +197,10 @@ those commits. Gate it:
 ```bash
 cd -- "${INSTALL_DIR:?INSTALL_DIR is not set: re-run Step 2 and substitute the printed path}" || exit 1
 { [ -f VERSION ] && [ -f setup ] && [ -f bin/gstack-config ] && _p=$(git rev-parse --show-prefix 2>/dev/null) && [ -z "$_p" ] && [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; } || { echo "ERROR: $INSTALL_DIR is not a gstack checkout; nothing was changed. Re-run Step 2." >&2; exit 1; }
+# Regenerable render-footprint dirt (setup re-renders it) never goes into the stash.
+git checkout -- 'SKILL.md' '*/SKILL.md' '*/sections/*.md' 2>/dev/null || true
 STASH_OUTPUT=$(git stash 2>&1)
-git reset --hard origin/main
+git reset --hard "${UPSTREAM_REF:?UPSTREAM_REF is not set: substitute the value Step 4 printed}"
 ./setup --refresh-registered
 ```
 If `$STASH_OUTPUT` contains "Saved working directory", warn the user: "Note: local changes were stashed (any modified generated SKILL.md/sections files were discarded first — they regenerate on setup). Run `git stash pop` in the skill directory to restore your own changes."
@@ -196,28 +208,26 @@ If `$STASH_OUTPUT` contains "Saved working directory", warn the user: "Note: loc
 **For vendored installs** (vendored, vendored-global):
 ```bash
 (cd -- "${INSTALL_DIR:?INSTALL_DIR is not set: re-run Step 2 and substitute the printed path}" && [ -f VERSION ] && [ -f setup ] && [ -f bin/gstack-config ]) || { echo "ERROR: INSTALL_DIR=${INSTALL_DIR:-} is not a gstack install; nothing was changed. Re-run Step 2." >&2; exit 1; }
-# A stale .bak from a previously crashed upgrade would make the mv below NEST
-# the live install inside it and the failure-restore arm would "restore" the
-# stale backup. It may also be the only good copy from that crashed run —
-# abort and let the human inspect, never delete it silently.
+# A stale .bak (a crashed upgrade's) would NEST the live install in the mv
+# below, and may be the only good copy: abort for the human, never delete it.
 [ -e "$INSTALL_DIR.bak" ] && { echo "ERROR: stale backup exists at $INSTALL_DIR.bak (from a previous failed upgrade?) — inspect it, salvage/remove it, then re-run." >&2; exit 1; }
 TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/gstack-upgrade.XXXXXX") || { echo "ERROR: mktemp failed — aborting upgrade (install untouched)." >&2; exit 1; }
-git clone --depth 1 https://github.com/garrytan/gstack.git "$TMP_DIR/gstack" || { echo "ERROR: clone failed — aborting upgrade (install untouched)." >&2; rm -rf "$TMP_DIR"; exit 1; }
-mv "$INSTALL_DIR" "$INSTALL_DIR.bak" || { rm -rf "$TMP_DIR"; exit 1; }
+git clone --depth 1 https://github.com/garrytan/gstack.git "$TMP_DIR/gstack" || { echo "ERROR: clone failed — aborting upgrade (install untouched)." >&2; rm -r "$TMP_DIR" </dev/null; exit 1; }
+mv "$INSTALL_DIR" "$INSTALL_DIR.bak" || { rm -r "$TMP_DIR" </dev/null; exit 1; }
 if mv "$TMP_DIR/gstack" "$INSTALL_DIR"; then
   if (cd "$INSTALL_DIR" && ./setup --refresh-registered); then
-    rm -rf "$INSTALL_DIR.bak" "$TMP_DIR"
+    rm -r "$INSTALL_DIR.bak" "$TMP_DIR" </dev/null
   else
-    rm -rf "$INSTALL_DIR"
+    rm -r "$INSTALL_DIR" </dev/null
     mv "$INSTALL_DIR.bak" "$INSTALL_DIR" || { echo "ERROR: restore failed; backup retained." >&2; exit 1; }
-    rm -rf "$TMP_DIR"
+    rm -r "$TMP_DIR" </dev/null
     echo "ERROR: setup failed; previous install restored." >&2
     exit 1
   fi
 else
   mv "$INSTALL_DIR.bak" "$INSTALL_DIR"
   echo "ERROR: swap failed — previous install restored; upgrade aborted." >&2
-  rm -rf "$TMP_DIR"
+  rm -r "$TMP_DIR" </dev/null
   exit 1
 fi
 ```
@@ -251,7 +261,7 @@ git rm -r --cached .claude/skills/gstack/ 2>/dev/null || true
 if ! grep -qF '.claude/skills/gstack/' .gitignore 2>/dev/null; then
   echo '.claude/skills/gstack/' >> .gitignore
 fi
-rm -rf "$LOCAL_GSTACK"
+rm -r "$LOCAL_GSTACK" </dev/null
 ```
 Tell user: "Removed vendored copy at `$LOCAL_GSTACK` (team mode active — global install is the source of truth). Commit the `.gitignore` change when ready."
 
@@ -261,11 +271,11 @@ Tell user: "Removed vendored copy at `$LOCAL_GSTACK` (team mode active — globa
 (cd -- "${LOCAL_GSTACK:?LOCAL_GSTACK is not set: re-run the detection block above and substitute the printed path}" && [ -f VERSION ] && [ -f setup ] && [ -f bin/gstack-config ]) || { echo "ERROR: LOCAL_GSTACK=${LOCAL_GSTACK:-} is not a gstack copy; nothing was changed." >&2; exit 1; }
 [ -e "$LOCAL_GSTACK.bak" ] && { echo "ERROR: stale vendored backup; inspect it before retrying." >&2; exit 1; }
 mv "$LOCAL_GSTACK" "$LOCAL_GSTACK.bak" || exit 1
-if cp -Rf "$INSTALL_DIR" "$LOCAL_GSTACK" && rm -rf "$LOCAL_GSTACK/.git" && (cd "$LOCAL_GSTACK" && ./setup --refresh-registered); then
-  rm -rf "$LOCAL_GSTACK.bak"
+if cp -Rf "$INSTALL_DIR" "$LOCAL_GSTACK" && { [ ! -e "$LOCAL_GSTACK/.git" ] || rm -r "$LOCAL_GSTACK/.git" </dev/null; } && (cd "$LOCAL_GSTACK" && ./setup --refresh-registered); then
+  rm -r "$LOCAL_GSTACK.bak" </dev/null
   echo "LOCAL_SYNC_OK"
 else
-  rm -rf "$LOCAL_GSTACK"
+  rm -r "$LOCAL_GSTACK" </dev/null
   mv "$LOCAL_GSTACK.bak" "$LOCAL_GSTACK" || { echo "ERROR: restore failed; backup retained." >&2; exit 1; }
   echo "ERROR: sync failed; previous vendored copy restored." >&2
   exit 1
@@ -275,40 +285,30 @@ Only on `LOCAL_SYNC_OK`, tell user: "Also updated vendored copy at `$LOCAL_GSTAC
 
 ### Step 4.75: Run version migrations
 
-After `./setup` completes, run any migration scripts for versions between the old
-and new version. Migrations handle state fixes that `./setup` alone can't cover
-(stale config, orphaned files, directory structure changes).
+After `./setup`, run the migrations in `gstack-upgrade/migrations/` (idempotent
+`v{VERSION}.sh` scripts; CONTRIBUTING.md says how to add one) newer than the old
+version: they fix state `./setup` alone cannot (stale config, orphaned files).
 
 ```bash
 MIGRATIONS_DIR="${INSTALL_DIR:?INSTALL_DIR is not set: re-run Step 2 and substitute the printed path}/gstack-upgrade/migrations"
 : "${OLD_VERSION:?OLD_VERSION is not set: substitute the value Step 3 printed}"
 if [ -d "$MIGRATIONS_DIR" ]; then
   for migration in $(find "$MIGRATIONS_DIR" -maxdepth 1 -name 'v*.sh' -type f 2>/dev/null | sort -V); do
-    # Extract version from filename: v0.15.2.0.sh → 0.15.2.0
     m_ver="$(basename "$migration" .sh | sed 's/^v//')"
-    # Run if this migration version is newer than old version
-    # (simple string compare works for dotted versions with same segment count)
     if [ "$OLD_VERSION" != "unknown" ] && [ "$(printf '%s\n%s' "$OLD_VERSION" "$m_ver" | sort -V | head -1)" = "$OLD_VERSION" ] && [ "$OLD_VERSION" != "$m_ver" ]; then
       echo "Running migration $m_ver..."
-      # GSTACK_INSTALL_DIR: migrations that clean the INSTALL (not just
-      # ~/.gstack state) default to ~/.claude/skills/gstack when unset —
-      # a repo-local install would silently no-op without this.
+      # Without GSTACK_INSTALL_DIR a migration that cleans the install assumes ~/.claude/skills/gstack.
       GSTACK_INSTALL_DIR="$INSTALL_DIR" bash "$migration" || echo "  Warning: migration $m_ver had errors (non-fatal)"
     fi
   done
 fi
 ```
 
-Migrations are idempotent bash scripts in `gstack-upgrade/migrations/`. Each is named
-`v{VERSION}.sh` and runs only when upgrading from an older version. See CONTRIBUTING.md
-for how to add new migrations.
-
 ### Step 4.8: Stop any stale daemon (unconditional)
 
-A browse daemon started before the upgrade keeps serving the OLD binary's code
-until it is stopped — it survives `git reset --hard` and `./setup` because the
-running process holds the old executable. Always run this step, using
-the install directory detected in Step 2.
+A browse daemon started before the upgrade keeps running the old binary (the
+reset and `./setup` do not stop it), so always run this step with the install
+directory from Step 2.
 
 ```bash
 INSTALL_DIR_PLACEHOLDER="<install dir from Step 2>"
@@ -333,8 +333,7 @@ else
 fi
 ```
 
-Replace `<install dir from Step 2>` with the actual install directory before
-running. Interpret the `DAEMON_CHECK` result:
+Substitute the install directory from Step 2, then act on `DAEMON_CHECK`:
 
 1. **`stale-responsive` + `DAEMON_STOPPED=yes`:** Tell the user "Stopped the
    old browse daemon (binary {OLD_HASH} → {NEW_HASH}). The next browse command
@@ -345,7 +344,7 @@ running. Interpret the `DAEMON_CHECK` result:
    busy right now. When it finishes, stop it with `browse stop` — or force it
    immediately with `browse --force-restart stop` (loses that session's
    tabs/cookies/logins)."
-3. **`none` / `dead` / `current`:** Nothing to do — say nothing.
+3. **`none` / `dead` / `current`:** say nothing.
 
 ### Step 5: Write marker + clear cache
 
@@ -353,13 +352,14 @@ running. Interpret the `DAEMON_CHECK` result:
 GSTACK_STATE_ROOT=$(~/.claude/skills/gstack/bin/gstack-paths --get GSTACK_STATE_ROOT); : "${GSTACK_STATE_ROOT:?gstack-paths failed; reinstall with ./setup or /gstack-upgrade}"
 mkdir -p "$GSTACK_STATE_ROOT"
 echo "$OLD_VERSION" > "$GSTACK_STATE_ROOT"/just-upgraded-from
-rm -f "$GSTACK_STATE_ROOT"/last-update-check
-rm -f "$GSTACK_STATE_ROOT"/update-snoozed
+rm "$GSTACK_STATE_ROOT/last-update-check" "$GSTACK_STATE_ROOT/update-snoozed" 2>/dev/null || :
 ```
 
 ### Step 6: Show What's New
 
-Read `$INSTALL_DIR/CHANGELOG.md`. Find all version entries between the old version and the new version. Summarize as 5-7 bullets grouped by theme. Don't overwhelm — focus on user-facing changes. Skip internal refactors unless they're significant.
+Read `$INSTALL_DIR/CHANGELOG.md`. Find all version entries between the old version and the new version. Summarize as 5-7 bullets grouped by theme, user-facing changes first.
+
+Four fields: summarize `git -C "$INSTALL_DIR" log --oneline <PRE_UPGRADE_COMMIT>..HEAD` (≤7 bullets) as "gstack v{old}, main at {sha}".
 
 Format:
 ```
@@ -375,7 +375,7 @@ Happy shipping!
 
 ### Step 7: Continue
 
-After showing What's New, continue with whatever skill the user originally invoked. The upgrade is done — no further action needed.
+Continue with the skill the user originally invoked; the upgrade is done.
 
 ---
 
@@ -388,9 +388,8 @@ When invoked directly as `/gstack-upgrade` (not from a preamble):
 ~/.claude/skills/gstack/bin/gstack-update-check --force 2>/dev/null || \
 .claude/skills/gstack/bin/gstack-update-check --force 2>/dev/null || true
 ```
-Use the output to determine if an upgrade is available.
 
-2. If `UPGRADE_AVAILABLE <old> <new>`: follow Steps 2-6 above.
+2. If `UPGRADE_AVAILABLE` (three or four fields): follow Steps 2-6 above.
 
    If `CHECK_FAILED ...`: the remote version could not be read, so the update
    status is unknown. Show the line (it names the URL that failed) and tell the

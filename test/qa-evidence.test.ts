@@ -495,7 +495,8 @@ test('every capture after an input change names the commands still to rerun, unt
   const materialized = f.run('materialize', f.root, 'annotations.json');
   expect(materialized.status, materialized.stderr).toBe(0);
   expect(receipt(materialized.stdout).verdict).toEqual({ status: 'pass', open: [] });
-  expect(receipt(materialized.stdout).next).toContain('this verdict is final for this report root');
+  expect(receipt(materialized.stdout).next).toContain('this verdict is final. Next, write the Markdown report beside evidence.json.');
+  expect(receipt(materialized.stdout).next).not.toContain('report root');
 });
 
 test('a descriptive classification is rejected before publication, so the corrected label can still materialize', () => {
@@ -523,6 +524,43 @@ test('captures list declared-but-unrun required probes without judging them', ()
   expect(receipt(result.stdout).requiredRemaining).toEqual(['bun run probe -- reject']);
 });
 
+test('post-repair required probes count only captures started after the last fixture-declared source edit', () => {
+  const f = fixture();
+  const src = path.join(f.root, 'src');
+  fs.mkdirSync(src);
+  fs.writeFileSync(path.join(src, 'worker.ts'), 'export const effect = 1;\n');
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(path.join(src, 'worker.ts'), old, old);
+  fs.utimesSync(src, old, old);
+  const probe = (program: string) => [process.execPath, '-e', program];
+  const [duplicate, partial] = [probe('console.log(JSON.stringify({scenario:"duplicate"}))'), probe('console.log(JSON.stringify({scenario:"partial"}))')];
+  const env = { ...process.env, GSTACK_QA_REQUIRED_PROBES: JSON.stringify([duplicate.join(' '), partial.join(' ')]),
+    GSTACK_QA_REQUIRED_AFTER_EDIT: JSON.stringify({ paths: [src], since: new Date(Date.now() - 30_000).toISOString() }) };
+  let last: Record<string, unknown> = {};
+  const capture = (captureId: string, argv: string[]) => {
+    const after = captureId === '001' ? [] : ['--after', String(Number(captureId) - 1).padStart(3, '0'), '--hypothesis', 'The previous scenario result shows which invariant the next probe must check.'];
+    const result = spawnSync(process.execPath, [CLI, 'capture', f.root, captureId, '--timeout-ms', '4000', ...after, '--', ...argv], { cwd: f.root, encoding: 'utf8', timeout: 10_000, env });
+    expect(result.status, result.stderr).toBe(0);
+    last = receipt(result.stdout);
+    return last.requiredRemaining as string[];
+  };
+  expect(capture('001', duplicate)).toEqual([duplicate.join(' '), partial.join(' ')]);
+  expect(capture('002', partial)).toEqual([duplicate.join(' '), partial.join(' ')]);
+  // The edit's mtime is pinned to capture 002's completion: a real write's mtime comes from the kernel's coarse clock,
+  // which lags Date.now() by up to a tick, while 002 started only one child run (a few ms on a fast machine) earlier;
+  // the GPT voice's run on 51f1e02 counted 002 as post-edit that way. 002 started before this instant and 003 after it.
+  const edit = new Date(Date.parse(String(last.completedAt)));
+  expect(Date.parse(String(last.startedAt))).toBeLessThan(edit.getTime());
+  fs.writeFileSync(path.join(src, 'worker.ts'), 'export const effect = 2;\n');
+  fs.utimesSync(path.join(src, 'worker.ts'), edit, edit);
+  expect(capture('003', duplicate)).toEqual([partial.join(' ')]);
+  expect(capture('004', partial)).toEqual([]);
+  const secondEdit = new Date(Date.now() + 60_000);
+  fs.writeFileSync(path.join(src, 'worker.ts'), 'export const effect = 3;\n');
+  fs.utimesSync(path.join(src, 'worker.ts'), secondEdit, secondEdit);
+  expect(capture('005', probe('console.log(JSON.stringify({scenario:"happy"}))'))).toEqual([duplicate.join(' '), partial.join(' ')]);
+});
+
 test('materialize accepts a single limits string as a one-item list', () => {
   const f = fixture();
   expect(f.capture('001', 'console.log(JSON.stringify({ step: 1 }))').status).toBe(0);
@@ -531,3 +569,75 @@ test('materialize accepts a single limits string as a one-item list', () => {
   expect(report.status, report.stderr).toBe(0);
   expect(JSON.parse(fs.readFileSync(path.join(f.root, 'evidence.json'), 'utf8')).limits).toEqual(['One probe only.']);
 });
+
+function refusedGroupKill(f: { root: string }, platform: NodeJS.Platform) {
+  const preload = path.join(f.root, 'refused-group-kill.ts');
+  const refused = path.join(f.root, 'refused-group-kill');
+  const group = path.join(f.root, 'refused-group');
+  fs.writeFileSync(preload, `import { appendFileSync, writeFileSync } from 'node:fs';
+if (process.argv[1] === ${JSON.stringify(CLI)}) {
+  Object.defineProperty(process, 'platform', { value: ${JSON.stringify(platform)} });
+  const kill = process.kill.bind(process);
+  process.kill = (pid, signal) => {
+    if (pid >= 0) return kill(pid, signal);
+    appendFileSync(${JSON.stringify(refused)}, String(signal ?? 'SIGTERM') + '\\n');
+    writeFileSync(${JSON.stringify(group)}, String(-pid));
+    throw Object.assign(new Error('kill EPERM'), { code: 'EPERM', errno: -1, syscall: 'kill' });
+  };
+}`);
+  return { preload, refused, group };
+}
+
+test.skipIf(process.platform === 'win32')('a refused group kill after the command exits still records a complete capture once the group is empty', () => {
+  const f = fixture();
+  const stub = refusedGroupKill(f, 'darwin');
+  const result = spawnSync(process.execPath, ['--preload', stub.preload, CLI, 'capture', f.root, '001', '--timeout-ms', '4000', '--', process.execPath, '-e', 'console.log("{}")'],
+    { cwd: f.root, encoding: 'utf8', timeout: 10_000 });
+  expect(fs.readFileSync(stub.refused, 'utf8')).toContain('SIGKILL');
+  expect(result.status, result.stderr).toBe(0);
+  expect(receipt(result.stdout)).toMatchObject({ status: 'complete', exitCode: 0 });
+});
+
+test.skipIf(process.platform === 'win32')('a refused group kill off macOS fails closed even once the group is empty', () => {
+  const f = fixture();
+  const stub = refusedGroupKill(f, 'linux');
+  const result = spawnSync(process.execPath, ['--preload', stub.preload, CLI, 'capture', f.root, '001', '--timeout-ms', '4000', '--', process.execPath, '-e', 'console.log("{}")'],
+    { cwd: f.root, encoding: 'utf8', timeout: 10_000 });
+  expect(fs.readFileSync(stub.refused, 'utf8')).toContain('SIGKILL');
+  expect(result.status).not.toBe(0);
+  expect(receipt(result.stdout)).toMatchObject({ status: 'incomplete', exitCode: 2 });
+});
+
+test.skipIf(process.platform === 'win32')('a refused group kill fails closed while the group still has a live member', () => {
+  const f = fixture();
+  const stub = refusedGroupKill(f, 'darwin');
+  const marker = path.join(f.root, 'member.pid');
+  const program = `const member = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); require('node:fs').writeFileSync(${JSON.stringify(marker)}, String(member.pid)); member.unref(); console.log('{}');`;
+  let pid = 0;
+  try {
+    const result = spawnSync(process.execPath, ['--preload', stub.preload, CLI, 'capture', f.root, '001', '--timeout-ms', '4000', '--', process.execPath, '-e', program],
+      { cwd: f.root, encoding: 'utf8', timeout: 10_000 });
+    pid = Number(fs.readFileSync(marker, 'utf8'));
+    expect(fs.readFileSync(stub.refused, 'utf8')).toContain('SIGKILL');
+    expect(() => process.kill(pid, 0)).not.toThrow();
+    expect(result.status).not.toBe(0);
+    expect(receipt(result.stdout)).toMatchObject({ status: 'incomplete', exitCode: 2 });
+  } finally {
+    if (pid > 0) try { process.kill(pid, 'SIGKILL'); } catch {}
+  }
+});
+
+for (const [state, status, exitCode] of [['RE', 'complete', 0], ['UE', 'complete', 0], ['R', 'incomplete', 2], ['S', 'incomplete', 2], ['X', 'incomplete', 2], ['RX', 'incomplete', 2]] as const) {
+  test.skipIf(process.platform === 'win32')(`a refused macOS group kill reads a listed member in ps state ${state} as ${status}`, () => {
+    const f = fixture();
+    const stub = refusedGroupKill(f, 'darwin');
+    const bin = path.join(f.root, 'bin');
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, 'ps'), `#!/bin/sh\nprintf '%s ${state}\\n' "$(cat ${JSON.stringify(stub.group)})"\n`, { mode: 0o755 });
+    const result = spawnSync(process.execPath, ['--preload', stub.preload, CLI, 'capture', f.root, '001', '--timeout-ms', '4000', '--', process.execPath, '-e', 'console.log("{}")'],
+      { cwd: f.root, encoding: 'utf8', timeout: 10_000, env: { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` } });
+    expect(fs.readFileSync(stub.refused, 'utf8')).toContain('SIGKILL');
+    expect(result.status, result.stderr).toBe(exitCode);
+    expect(receipt(result.stdout)).toMatchObject({ status, exitCode });
+  });
+}

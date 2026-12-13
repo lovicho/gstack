@@ -16,17 +16,24 @@
  */
 
 import type { ChildProcess } from 'node:child_process';
-import { chromium, type Browser, type BrowserContext, type BrowserContextOptions, type Page, type Locator, type Cookie } from 'playwright';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { chromium, type Browser, type BrowserContext, type BrowserContextOptions, type Page, type Request, type Locator, type Cookie } from 'playwright';
 import { writeSecureFile, mkdirSecure } from './file-permissions';
-import { addConsoleEntry, addNetworkEntry, addDialogEntry, networkBuffer, type DialogEntry } from './buffers';
+import { addConsoleEntry, addNetworkEntry, addDialogEntry, type DialogEntry, type NetworkEntry } from './buffers';
 import { emitActivity } from './activity';
 import { validateNavigationUrl, blockedNavigationReason } from './url-validation';
-import { TabSession, type RefEntry } from './tab-session';
+import { TabSession, type DeviceProfile, type RefEntry, type SnapshotBaseline } from './tab-session';
 import { resolveChromiumProfile, cleanSingletonLocks, resolveConfig } from './config';
 import { ensureProjectProfile } from './chromium-profiles';
 import { launchWithXProtectHeal } from './xprotect-heal';
+import { explainSandboxFailure, sandboxBlockedByHost, shouldEnableChromiumSandbox } from './chromium-sandbox';
+import { DIRECT_PROXY_ARG, forcesDirect } from './proxy-config';
+import { assertPublicOnlyLaunch, WEBRTC_PROXIED_ONLY_ARG } from './public-only';
 import { readPidStartTime, shouldSpawnXvfb, spawnFreeXvfb, xvfbInstallHint, type XvfbHandle } from './xvfb';
 import { withCdpSession } from './cdp-bridge';
+import { applyDevice } from './device-emulation';
+import { resultLine } from '../../lib/result-codes';
+import { sanitizeEcho } from '../../lib/sanitize-echo';
 import type { MemorySnapshot, MemoryStructureStats, MemoryTabSnapshot, MemoryProcess } from './memory-snapshot';
 
 /**
@@ -53,6 +60,24 @@ export function headlessGpuArgs(platform: string, env: NodeJS.ProcessEnv): strin
 }
 
 /**
+ * Silent-by-default audio for automated headless browser runs: Chromium can
+ * still open host audio streams in headless mode unless `--mute-audio` is
+ * passed, causing unattended QA and visual checks to play sound on host
+ * speakers. Set `GSTACK_BROWSE_AUDIO=1` (or `true`/`on`) to opt out when
+ * explicitly testing audio playback. Deliberately NOT in
+ * `buildGStackLaunchArgs`: interactive headed / GStack Browser sessions keep
+ * audio enabled.
+ */
+export function headlessAudioEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const v = (env.GSTACK_BROWSE_AUDIO || '').trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'on';
+}
+
+export function headlessAudioArgs(env: NodeJS.ProcessEnv = process.env): string[] {
+  return headlessAudioEnabled(env) ? [] : ['--mute-audio'];
+}
+
+/**
  * Detect whether GSTACK_CHROMIUM_PATH points at a custom Chromium build that
  * already bakes the gstack extension in as a component extension (e.g.,
  * GStack Browser.app / GBrowser). Passing --load-extension against such a
@@ -70,35 +95,7 @@ export function isCustomChromium(): boolean {
   return p.includes('GBrowser') || p.includes('gbrowser');
 }
 
-/**
- * Decide whether Playwright should request Chromium's sandbox.
- *
- * Returns false on Windows (Bun→Node→Chromium chain breaks the sandbox,
- * GitHub #276) and on Linux under root / CI / container (sandbox needs
- * unprivileged user namespaces, which are missing for root and typically
- * disabled in containers).
- *
- * When false, Playwright auto-adds --no-sandbox to the launch args — the
- * desired behavior in those environments. When true, Playwright does NOT
- * add --no-sandbox, which keeps Chromium's "unsupported command-line flag"
- * yellow infobar from appearing on every headed launch.
- *
- * The headless launch path also pushes an explicit '--no-sandbox' into args
- * when CI/CONTAINER/root is set; that push is now defensively redundant
- * (Playwright will add it anyway when this returns false) and harmless.
- */
-export function shouldEnableChromiumSandbox(): boolean {
-  if (process.platform === 'win32') return false;
-  // Explicit user override for Ubuntu/AppArmor and similar environments where
-  // unprivileged Chromium sandboxing is blocked even for normal users (the
-  // sandbox needs unprivileged user namespaces that the host policy denies,
-  // so /qa hangs without --no-sandbox). Setting GSTACK_CHROMIUM_NO_SANDBOX=1
-  // forces the sandbox off without changing the default for everyone else.
-  // See #1562.
-  if (process.env.GSTACK_CHROMIUM_NO_SANDBOX === '1') return false;
-  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
-  return !(process.env.CI || process.env.CONTAINER || isRoot);
-}
+export { shouldEnableChromiumSandbox } from './chromium-sandbox';
 
 /**
  * Thrown by probePoisonedChromiumBundle() when it finds — and removes — a
@@ -288,6 +285,44 @@ export async function handleChromiumDisconnect(browser: Browser | null): Promise
   process.exit(1);
 }
 
+/**
+ * How long a tab-independent read waits on one tab's renderer (#3247). A page
+ * stuck in a long script never answers page.evaluate() or page.title(); before
+ * this bound, one such tab made /health call the whole daemon unhealthy and
+ * hung `tabs`. Kept well under the CLI's /health request timeout
+ * (HEALTH_REQUEST_TIMEOUT_MS in cli.ts) so the CLI reads the answer instead of
+ * timing out on it.
+ */
+export const TAB_PROBE_TIMEOUT_MS = 1_000;
+
+/**
+ * Budget for saveState()'s per-tab storage read. Longer than the probe: a tab
+ * that misses it falls back to the last storage it answered with, which may
+ * be stale, so only a tab that is really stuck takes that path.
+ */
+const TAB_STORAGE_READ_TIMEOUT_MS = 5_000;
+
+type TabStorage = { localStorage: Record<string, string>; sessionStorage: Record<string, string> };
+type TabReadKind = 'probe' | 'title' | 'storage';
+
+function urlOrigin(url: string): string {
+  return URL.canParse(url) ? new URL(url).origin : '';
+}
+
+/**
+ * Resolve with `work`'s value, or with undefined once `ms` passes. The losing
+ * read settles on its own when the renderer frees up, so callers pass a promise
+ * that cannot reject.
+ */
+function withinTabBudget<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms);
+    (timer as { unref?: () => void }).unref?.();
+  });
+  return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
+}
+
 export type { RefEntry };
 
 // Re-export TabSession for consumers
@@ -298,7 +333,7 @@ export interface BrowserState {
   pages: Array<{
     url: string;
     isActive: boolean;
-    storage: { localStorage: Record<string, string>; sessionStorage: Record<string, string> } | null;
+    storage: TabStorage | null;
     /**
      * HTML content loaded via load-html (setContent), replayed after context recreation.
      * In-memory only — never persisted to disk (HTML may contain secrets or customer data).
@@ -311,8 +346,15 @@ export interface BrowserState {
      * In-memory only.
      */
     owner?: string;
+    /** `$B device` profile, re-applied before the restored tab's first request. */
+    device?: DeviceProfile;
+    /** The tab's id before the save, so scopes on it follow it to its restored id. In-memory only. */
+    tabId?: number;
   }>;
 }
+
+/** The tab a scoped request runs on; owner set for session scopes (#1961). */
+export interface TabScope { tabId: number; owner?: string; picked?: number }
 
 export class BrowserManager {
   private browser: Browser | null = null;
@@ -322,9 +364,22 @@ export class BrowserManager {
   // points this at the local bridge (socks5://127.0.0.1:<bridgePort>); for
   // HTTP/HTTPS or unauth SOCKS5, it's the upstream URL directly.
   private proxyConfig: { server: string; bypass?: string; username?: string; password?: string } | null = null;
+  /** Public-only mode (#4812): the guard's (or trusted upstream's) proxy server, or null when off. */
+  private publicOnlyServer: string | null = null;
+  /** Public-only with the guard as Chromium's proxy (a SOCKS5 server there is always the guard), not a trusted HTTP(S) upstream. */
+  private publicOnlyGuarded = false;
   private pages: Map<number, Page> = new Map();
+  private pendingPageTabIds: WeakMap<Page, number> = new WeakMap();
   private tabSessions: Map<number, TabSession> = new Map();
   private activeTabId: number = 0;
+  /**
+   * The tab one request runs on (#1961). A request that names a tab or a
+   * session runs inside this scope, so every getActiveSession() under it, after
+   * any await, resolves to that tab and never moves activeTabId for other
+   * callers. A scope with an owner follows that owner's tab across a context
+   * rebuild, which gives every tab a new id.
+   */
+  private readonly tabScope = new AsyncLocalStorage<TabScope>();
   private nextTabId: number = 1;
   private extraHeaders: Record<string, string> = {};
   private customUserAgent: string | null = null;
@@ -354,10 +409,19 @@ export class BrowserManager {
   // ─── Tab Ownership (multi-agent isolation) ──────────────
   // Maps tabId → clientId. Unowned tabs (not in this map) are root-only for writes.
   private tabOwnership: Map<number, string> = new Map();
+  /** Old tab id → its id after a context rebuild, so every scope on it follows it. */
+  private restoredTabIds = new Map<number, number>();
   /** Headless launch with BROWSE_EXTENSIONS_DIR: a persistent context (#2281). */
   private extensionContext = false;
   /** Pending and recorded navigation-guard verdicts per page (D2). */
   private navigationGuards = new WeakMap<Page, { pending: Set<Promise<void>>; blocked: string | null }>();
+  /** One pending read per page and kind (#3247). A read that outlives its
+   * budget stays queued in the renderer until the page frees up, so a stuck
+   * tab reuses it instead of collecting a new one on every /health poll,
+   * `tabs` call or persist tick. */
+  private pendingTabReads = new WeakMap<Page, Map<TabReadKind, Promise<unknown>>>();
+  /** The last storage each page answered with, and the origin it came from. */
+  private lastTabStorage = new WeakMap<Page, { origin: string; storage: TabStorage }>();
   // Our own 'disconnected' listeners per browser. Detach only these: removing
   // every 'disconnected' listener also strips Playwright's internal one that
   // resolves browser.close(), so each close waited the full race timeout (and
@@ -406,6 +470,7 @@ export class BrowserManager {
   private xvfb: XvfbHandle | null = null;
   private displayAllocation: Promise<void> | null = null;
   private handoffPending: Promise<string> | null = null;
+  private activeTabRecovery: Promise<void> | null = null;
   private closing = false;
   private handoffPrevious: { browser: Browser; pages: Map<number, Page>; tabSessions: Map<number, TabSession>; activeTabId: number } | null = null;
 
@@ -534,8 +599,11 @@ export class BrowserManager {
       path.resolve(__dirname, '..', '..', 'extension'),
       // Global gstack install
       path.join(process.env.HOME || '', '.claude', 'skills', 'gstack', 'extension'),
-      // Git repo root (detected via BROWSE_STATE_FILE location)
+      // Git repo root (detected via BROWSE_PROJECT_DIR or BROWSE_STATE_FILE location)
       (() => {
+        if (process.env.BROWSE_PROJECT_DIR) {
+          return path.join(process.env.BROWSE_PROJECT_DIR, '.claude', 'skills', 'gstack', 'extension');
+        }
         const stateFile = process.env.BROWSE_STATE_FILE || '';
         if (stateFile) {
           const repoRoot = path.resolve(path.dirname(stateFile), '..');
@@ -567,6 +635,35 @@ export class BrowserManager {
   }
 
   /**
+   * Public-only mode (#4812): pin the proxy server.ts just set as the only
+   * one every later launch may use (proxyLaunchArgs checks it).
+   */
+  setPublicOnly(): void {
+    this.publicOnlyServer = this.proxyConfig?.server ?? null;
+    this.publicOnlyGuarded = this.publicOnlyServer?.startsWith('socks5://') ?? false;
+  }
+
+  isPublicOnly(): boolean {
+    return this.publicOnlyServer !== null;
+  }
+
+  /**
+   * Playwright passes a configured proxy explicitly as --proxy-server, so only
+   * a session browse resolved to direct was exposed: `BROWSE_PROXY_URL=direct`
+   * on a machine with HTTPS_PROXY set still routed every `goto` through that
+   * proxy (#3440 item 8). Direct now means DIRECT_PROXY_ARG on every launch
+   * path (headless, the extension context, headed, handoff) wherever Chromium
+   * would otherwise pick a proxy browse did not resolve (forcesDirect).
+   */
+  private proxyLaunchArgs(): string[] {
+    if (this.publicOnlyServer !== null) {
+      assertPublicOnlyLaunch(this.proxyConfig, this.publicOnlyServer);
+      return [WEBRTC_PROXIED_ONLY_ARG];
+    }
+    return !this.proxyConfig && forcesDirect(process.env) ? [DIRECT_PROXY_ARG] : [];
+  }
+
+  /**
    * Get the ref map for external consumers (e.g., /refs endpoint).
    */
   getRefMap(): Array<{ ref: string; role: string; name: string }> {
@@ -587,7 +684,7 @@ export class BrowserManager {
     // macOS still showed (#2281, #432).
     const extensionsDir = process.env.BROWSE_EXTENSIONS_DIR;
     const { STEALTH_LAUNCH_ARGS, buildGStackLaunchArgs, STEALTH_IGNORE_DEFAULT_ARGS } = await import('./stealth');
-    const launchArgs: string[] = [...STEALTH_LAUNCH_ARGS, ...buildGStackLaunchArgs()];
+    const launchArgs: string[] = [...STEALTH_LAUNCH_ARGS, ...buildGStackLaunchArgs(), ...this.proxyLaunchArgs()];
     // #2771/#1968: honor GSTACK_CHROMIUM_PATH headless too (NixOS, macOS 13).
     // That bundle belongs to the user, so the XProtect heal never touches it,
     // and a launch failure names it.
@@ -600,9 +697,8 @@ export class BrowserManager {
 
     // Docker/CI/root: Chromium sandbox requires unprivileged user namespaces which
     // are typically disabled in containers and are never available for the root
-    // user on Linux. Detect all three cases and add --no-sandbox automatically.
-    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
-    if (process.env.CI || process.env.CONTAINER || isRoot) {
+    // user on Linux. Detect those cases and add --no-sandbox automatically.
+    if (sandboxBlockedByHost()) {
       launchArgs.push('--no-sandbox');
     }
 
@@ -622,6 +718,9 @@ export class BrowserManager {
 
     // #2709: headless-only GPU flags; headed/GBrowser sessions keep the GPU.
     launchArgs.push(...headlessGpuArgs(process.platform, process.env));
+    // Keep automated headless runs silent by default (GSTACK_BROWSE_AUDIO=1 opts out).
+    const audioEnabled = headlessAudioEnabled(process.env);
+    launchArgs.push(...headlessAudioArgs(process.env));
 
     const contextOptions: BrowserContextOptions = {
       viewport: { width: this.currentViewport.width, height: this.currentViewport.height },
@@ -646,7 +745,7 @@ export class BrowserManager {
         ...contextOptions,
         ...(executablePath ? { executablePath } : {}),
         ...(this.proxyConfig ? { proxy: this.proxyConfig } : {}),
-      }), { usesCustomExecutable: Boolean(executablePath) }).catch(nameCustomChromium);
+      }), { usesCustomExecutable: Boolean(executablePath) }).catch(nameCustomChromium).catch(explainSandboxFailure);
       this.extensionContext = true;
       this.browser = this.context.browser();
       this.onBrowserDisconnected(this.browser, () => {
@@ -686,9 +785,12 @@ export class BrowserManager {
       // namespaces that aren't available.
       chromiumSandbox: shouldEnableChromiumSandbox(),
       ...(launchArgs.length > 0 ? { args: launchArgs } : {}),
+      // Playwright injects --mute-audio into its headless defaults, so opt-in
+      // playback must filter it out in addition to omitting gstack's own flag.
+      ...(audioEnabled ? { ignoreDefaultArgs: ['--mute-audio'] } : {}),
       ...(executablePath ? { executablePath } : {}),
       ...(this.proxyConfig ? { proxy: this.proxyConfig } : {}),
-    }), { usesCustomExecutable: Boolean(executablePath) }).catch(nameCustomChromium);
+    }), { usesCustomExecutable: Boolean(executablePath) }).catch(nameCustomChromium).catch(explainSandboxFailure);
 
     // Chromium disconnect → distinguish clean user-quit from crash. Both
     // events look identical to Playwright (one 'disconnected' fires), but
@@ -761,6 +863,7 @@ export class BrowserManager {
       // empty-fallback returns native), so this is safe on stock Playwright
       // Chromium too.
       ...buildGStackLaunchArgs(),
+      ...this.proxyLaunchArgs(),
     ];
     if (extensionPath) {
       // Skip --load-extension when running against a custom Chromium build
@@ -895,7 +998,7 @@ export class BrowserManager {
       ...(executablePath ? { executablePath } : {}),
       ...(this.proxyConfig ? { proxy: this.proxyConfig } : {}),
       ignoreDefaultArgs: STEALTH_IGNORE_DEFAULT_ARGS,
-    }), { usesCustomExecutable: Boolean(executablePath) });
+    }), { usesCustomExecutable: Boolean(executablePath) }).catch(explainSandboxFailure);
     this.browser = this.context.browser();
     this.connectionMode = 'headed';
     this.intentionalDisconnect = false;
@@ -1087,20 +1190,43 @@ export class BrowserManager {
     this.closeOwnedDisplay();
   }
 
-  /** Health check — verifies Chromium is connected AND responsive */
-  async isHealthy(): Promise<boolean> {
-    if (!this.browser || !this.browser.isConnected()) return false;
-    try {
-      const page = this.pages.get(this.activeTabId);
-      if (!page) return true; // connected but no pages — still healthy
-      await Promise.race([
-        page.evaluate('1'),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 2000)),
-      ]);
-      return true;
-    } catch {
-      return false;
+  /**
+   * Daemon liveness for /health: Chromium is connected. The active tab is NOT
+   * part of it (#3247): a page stuck in a long script is one busy tab, not a
+   * dead daemon, and the CLI gates every command on this answer — including
+   * the tabs, tab, closetab and stop commands that get out of that state.
+   * probeActiveTab() reports the tab on its own.
+   */
+  isHealthy(): boolean {
+    return Boolean(this.browser?.isConnected());
+  }
+
+  /**
+   * Does the active tab's main thread answer within `timeoutMs`? Null when
+   * there is no active page. A rejected evaluate (crashed or closing target)
+   * also counts as not responsive.
+   */
+  async probeActiveTab(timeoutMs = TAB_PROBE_TIMEOUT_MS): Promise<{ id: number; responsive: boolean } | null> {
+    const id = this.activeTabId;
+    const page = this.pages.get(id);
+    if (!page) return null;
+    const probe = this.sharedTabRead(page, 'probe', () => page.evaluate('1').then(() => true, () => false));
+    return { id, responsive: (await withinTabBudget(probe, timeoutMs)) === true };
+  }
+
+  /** Join the page's pending read of this kind, or start one. `read` must not
+   * reject. */
+  private sharedTabRead<T>(page: Page, kind: TabReadKind, read: () => Promise<T>): Promise<T> {
+    let reads = this.pendingTabReads.get(page);
+    if (!reads) {
+      reads = new Map();
+      this.pendingTabReads.set(page, reads);
     }
+    const pending = reads.get(kind);
+    if (pending) return pending as Promise<T>;
+    const started = read().finally(() => reads.delete(kind));
+    reads.set(kind, started);
+    return started;
   }
 
   // ─── Tab Management ────────────────────────────────────────
@@ -1115,19 +1241,29 @@ export class BrowserManager {
       normalizedUrl = await validateNavigationUrl(url);
     }
 
+    const activeBefore = this.activeTabId;
     const page = await this.context.newPage();
-    const id = this.nextTabId++;
-    this.pages.set(id, page);
-    this.tabSessions.set(id, new TabSession(page));
-    this.activeTabId = id;
+    let id = [...this.pages].find(([, p]) => p === page)?.[0];
+    const adopted = id !== undefined;
+    if (id === undefined) {
+      id = this.nextTabId++;
+      this.pages.set(id, page);
+      this.tabSessions.set(id, new TabSession(page));
+    }
+    const scope = this.tabScope.getStore();
+    if (scope) {
+      scope.tabId = id;
+      if (this.activeTabId === id) this.activeTabId = activeBefore;
+    } else this.activeTabId = id;
 
     // Record tab ownership for multi-agent isolation
-    if (clientId) {
-      this.tabOwnership.set(id, clientId);
+    const owner = clientId ?? scope?.owner;
+    if (owner) {
+      this.tabOwnership.set(id, owner);
     }
 
     // Wire up console/network/dialog capture
-    this.wirePageEvents(page);
+    if (!adopted) this.wirePageEvents(page);
 
     if (normalizedUrl) {
       await page.goto(normalizedUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
@@ -1137,9 +1273,10 @@ export class BrowserManager {
   }
 
   async closeTab(id?: number): Promise<void> {
-    const tabId = id ?? this.activeTabId;
+    const tabId = id ?? this.getActiveTabId();
     const page = this.pages.get(tabId);
     if (!page) throw new Error(`Tab ${tabId} not found`);
+    const scope = this.tabScope.getStore();
 
     // Capture BEFORE close(): the page 'close' event handler wired in
     // wirePageEvents() can fire while page.close() is awaited. It removes
@@ -1149,15 +1286,21 @@ export class BrowserManager {
     // close() resolves varies across Playwright/Chromium versions and
     // machines, and losing the race means the last-tab auto-create below
     // never runs, leaving the manager with zero tabs.
-    const wasActive = tabId === this.activeTabId;
+    const wasActive = tabId === this.getActiveTabId();
 
     await page.close();
     this.pages.delete(tabId);
     this.tabSessions.delete(tabId);
     this.tabOwnership.delete(tabId);
+    this.runCodeLeases.delete(tabId);
+    this.quarantinedTabs.delete(tabId);
 
-    // Switch to another tab if we closed the active one
-    if (wasActive) {
+    // Switch to another tab if we closed the active one. A scoped request moves
+    // only its own scope, to another tab of the same owner when there is one.
+    if (wasActive && scope && this.pages.size > 0) {
+      const ownedTabs = scope.owner ? this.tabsOwnedBy(scope.owner) : [];
+      if (ownedTabs.length > 0) scope.tabId = ownedTabs[ownedTabs.length - 1]!;
+    } else if (wasActive) {
       const remaining = [...this.pages.keys()];
       if (remaining.length === 0) {
         // No tabs left — create a new blank one
@@ -1172,7 +1315,9 @@ export class BrowserManager {
 
   switchTab(id: number, opts?: { bringToFront?: boolean }): void {
     if (!this.tabSessions.has(id)) throw new Error(`Tab ${id} not found`);
-    this.activeTabId = id;
+    const scope = this.tabScope.getStore();
+    if (scope) scope.tabId = scope.picked = id;
+    else this.activeTabId = id;
     // Only bring to front when explicitly requested (user-initiated tab switch).
     // Internal tab pinning (BROWSE_TAB) should NOT steal focus.
     if (opts?.bringToFront !== false) {
@@ -1226,7 +1371,47 @@ export class BrowserManager {
   }
 
   getActiveTabId(): number {
-    return this.activeTabId;
+    const scope = this.tabScope.getStore();
+    return scope ? this.resolveScopeTab(scope) : this.activeTabId;
+  }
+
+  /** The scope's tab; an owned scope whose tab is gone (context rebuild) or neither owned nor picked with `tab <id>` moves to its owner's newest tab. */
+  resolveScopeTab(scope: TabScope): number {
+    for (let hops = 0; hops < 64 && !this.pages.has(scope.tabId) && this.restoredTabIds.has(scope.tabId); hops++) {
+      const moved = this.restoredTabIds.get(scope.tabId)!;
+      if (scope.picked === scope.tabId) scope.picked = moved;
+      scope.tabId = moved;
+    }
+    const kept = this.tabOwnership.get(scope.tabId) === scope.owner || scope.picked === scope.tabId;
+    if (scope.owner && !(this.pages.has(scope.tabId) && kept)) {
+      const ownedTabs = this.tabsOwnedBy(scope.owner);
+      if (ownedTabs.length > 0) scope.tabId = ownedTabs[ownedTabs.length - 1]!;
+    }
+    return scope.tabId;
+  }
+
+  tabUrl(tabId: number): string | null {
+    return this.pages.get(tabId)?.url() ?? null;
+  }
+
+  /** Run fn with every active-tab lookup bound to scope.tabId (see tabScope). */
+  runInTab<T>(scope: TabScope, fn: () => Promise<T>): Promise<T> {
+    return this.tabScope.run(scope, fn);
+  }
+
+  hasTab(tabId: number): boolean {
+    return this.pages.has(tabId);
+  }
+
+  getTabIdForPage(page: Page): number | undefined {
+    for (const [id, p] of this.pages) {
+      if (p === page) return id;
+    }
+    return this.pendingPageTabIds.get(page);
+  }
+
+  tabsOwnedBy(owner: string): number[] {
+    return [...this.tabOwnership].filter(([id, o]) => o === owner && this.pages.has(id)).map(([id]) => id).sort((a, b) => a - b);
   }
 
   getTabCount(): number {
@@ -1298,23 +1483,73 @@ export class BrowserManager {
     return released;
   }
 
-  async getTabListWithTitles(): Promise<Array<{ id: number; url: string; title: string; active: boolean }>> {
-    const tabs: Array<{ id: number; url: string; title: string; active: boolean }> = [];
-    for (const [id, page] of this.pages) {
-      tabs.push({
+  /**
+   * Every tab with its title. Titles are read in parallel, each bounded by
+   * TAB_PROBE_TIMEOUT_MS: a tab whose renderer is stuck comes back with
+   * `busy: true` and an empty title instead of hanging the list (#3247).
+   */
+  async getTabListWithTitles(): Promise<Array<{ id: number; url: string; title: string; active: boolean; busy: boolean; owner: string | null }>> {
+    const activeId = this.getActiveTabId();
+    return Promise.all([...this.pages].map(async ([id, page]) => {
+      const title = await withinTabBudget(
+        this.sharedTabRead(page, 'title', () => page.title().catch(() => '')), TAB_PROBE_TIMEOUT_MS);
+      return {
         id,
         url: page.url(),
-        title: await page.title().catch(() => ''),
-        active: id === this.activeTabId,
-      });
-    }
-    return tabs;
+        title: title ?? '',
+        active: id === activeId,
+        busy: title === undefined,
+        owner: this.tabOwnership.get(id) ?? null,
+      };
+    }));
   }
 
   // ─── Session Access ────────────────────────────────────────
+  /**
+   * Restore an active tab when every page was closed outside the CLI (for
+   * example, the user closed the headed window). The page 'close' handler is
+   * synchronous and cannot open a replacement, which left activeTabId at 0 and
+   * every later command, including status and stop, failing with "No active
+   * page". closeTab() already opens a blank tab for the last-tab case; this
+   * covers the external path. Concurrent callers share one recovery. Returns
+   * true when a new tab had to be opened.
+   */
+  async ensureActiveTab(): Promise<boolean> {
+    if (this.tabSessions.has(this.getActiveTabId())) return false;
+    const remaining = [...this.tabSessions.keys()];
+    if (remaining.length > 0) {
+      this.activeTabId = remaining[remaining.length - 1]!;
+      return false;
+    }
+    if (!this.context) throw new Error('Browser not launched');
+    this.activeTabRecovery ??= this.newTab()
+      .then(() => {})
+      .finally(() => { this.activeTabRecovery = null; });
+    await this.activeTabRecovery;
+    return true;
+  }
+
+  /**
+   * Called before every command runs (#3167). status, stop and restart never
+   * open a tab, so a daemon whose browser or context is gone can still report
+   * and be stopped. Any other command gets an active tab: a failed recovery is
+   * BROWSE_TAB_UNRECOVERABLE with the restart command, and a command that runs
+   * on a newly opened tab gets the returned one-line warning.
+   */
+  async ensureCommandTab(command: string): Promise<string | undefined> {
+    if (BrowserManager.NO_TAB_RECOVERY.has(command)) return undefined;
+    try {
+      if (!(await this.ensureActiveTab())) return undefined;
+    } catch (err: any) {
+      throw new Error(resultLine('browse', 'BROWSE_TAB_UNRECOVERABLE', sanitizeEcho(err?.message ?? String(err))));
+    }
+    return '[browse] warning: every tab was closed outside browse, so this command ran on a new blank tab; open your page again with: browse goto <url>';
+  }
+  private static readonly NO_TAB_RECOVERY = new Set(['status', 'stop', 'restart']);
+
   /** Get the TabSession for the active tab. */
   getActiveSession(): TabSession {
-    const session = this.tabSessions.get(this.activeTabId);
+    const session = this.tabSessions.get(this.getActiveTabId());
     if (!session) throw new Error('No active page. Use "browse goto <url>" first.');
     return session;
   }
@@ -1340,6 +1575,72 @@ export class BrowserManager {
 
   private tabLocks: Map<number, Promise<void>> = new Map();
   private globalCdpLockTail: Promise<void> = Promise.resolve();
+  private runCodeLeases: Map<number, string> = new Map();
+  private runCodeActiveWorkers: Set<number> = new Set();
+  private activeTabMutations: Map<number, number> = new Map();
+  private activeContextReplacements = 0;
+  private quarantinedTabs: Map<number, string> = new Map();
+
+  beginTabMutation(tabId: number): void {
+    this.activeTabMutations.set(tabId, (this.activeTabMutations.get(tabId) ?? 0) + 1);
+  }
+
+  endTabMutation(tabId: number): void {
+    const next = (this.activeTabMutations.get(tabId) ?? 0) - 1;
+    if (next <= 0) this.activeTabMutations.delete(tabId);
+    else this.activeTabMutations.set(tabId, next);
+  }
+
+  beginContextReplacement(): void {
+    this.activeContextReplacements += 1;
+  }
+
+  endContextReplacement(): void {
+    this.activeContextReplacements = Math.max(0, this.activeContextReplacements - 1);
+  }
+
+  hasAnyRunCodeLease(): boolean {
+    return this.runCodeLeases.size > 0;
+  }
+
+  getFirstRunCodeLeaseTabId(): number | null {
+    return this.runCodeLeases.keys().next().value ?? null;
+  }
+
+  /** Acquire the dedicated per-tab run-code lease (non-blocking, refuses if another run-code, mutation, or context rebuild is in flight). */
+  acquireRunCodeLease(tabId: number, runId: string): boolean {
+    if (this.runCodeLeases.has(tabId) || (this.activeTabMutations.get(tabId) ?? 0) > 0 || this.activeContextReplacements > 0) return false;
+    this.runCodeLeases.set(tabId, runId);
+    return true;
+  }
+
+  releaseRunCodeLease(tabId: number, runId: string): void {
+    if (this.runCodeLeases.get(tabId) === runId) {
+      this.runCodeLeases.delete(tabId);
+      this.runCodeActiveWorkers.delete(tabId);
+    }
+  }
+
+  setRunCodeWorkerActive(tabId: number, active: boolean): void {
+    if (active) this.runCodeActiveWorkers.add(tabId);
+    else this.runCodeActiveWorkers.delete(tabId);
+  }
+
+  isRunCodeWorkerActive(tabId: number): boolean {
+    return this.runCodeActiveWorkers.has(tabId);
+  }
+
+  isTabBusyWithRunCode(tabId: number): boolean {
+    return this.runCodeLeases.has(tabId);
+  }
+
+  quarantineTab(tabId: number, reason: string): void {
+    this.quarantinedTabs.set(tabId, reason);
+  }
+
+  getTabQuarantineReason(tabId: number): string | null {
+    return this.quarantinedTabs.get(tabId) ?? null;
+  }
 
   /**
    * Acquire the per-tab CDP lock with a timeout. Returns a release fn.
@@ -1545,11 +1846,11 @@ export class BrowserManager {
   }
 
   // ─── Snapshot Diffing (delegates to active session) ─────────
-  setLastSnapshot(text: string | null) {
-    this.getActiveSession().setLastSnapshot(text);
+  setLastSnapshot(snapshot: SnapshotBaseline | null) {
+    this.getActiveSession().setLastSnapshot(snapshot);
   }
 
-  getLastSnapshot(): string | null {
+  getLastSnapshot(): SnapshotBaseline | null {
     return this.getActiveSession().getLastSnapshot();
   }
 
@@ -1603,21 +1904,31 @@ export class BrowserManager {
     }
     if (!this.context) throw new Error('Browser not launched');
 
-    const tabId = this.activeTabId;
+    const tabId = this.getActiveTabId();
     const pinned = this.getPage();
     const loaded = this.getActiveSession().getLoadedHtml();
     const url = pinned.url();
+    const activeBefore = this.activeTabId;
     const page = await this.context.newPage();
+    const listenerId = [...this.pages].find(([, p]) => p === page)?.[0];
+    if (listenerId !== undefined) {
+      this.pages.delete(listenerId);
+      this.tabSessions.delete(listenerId);
+    }
+    this.activeTabId = activeBefore;
     const session = new TabSession(page);
-    this.wirePageEvents(page);
+    if (listenerId === undefined) this.wirePageEvents(page);
+    this.pendingPageTabIds.set(page, tabId);
     try {
       if (loaded) await session.setTabContent(loaded.html, { waitUntil: loaded.waitUntil });
       else if (url !== 'about:blank') await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
     } catch (err) {
+      this.pendingPageTabIds.delete(page);
       await page.close().catch(() => {});
       throw err;
     }
     this.pages.set(tabId, page);
+    this.pendingPageTabIds.delete(page);
     this.tabSessions.set(tabId, session);
     await pinned.close().catch(() => {});
     await page.bringToFront().catch(() => {});
@@ -1670,7 +1981,9 @@ export class BrowserManager {
   // ─── State Save/Restore (shared by recreateContext + handoff) ─
   /**
    * Capture browser state: cookies, localStorage, sessionStorage, URLs, active tab.
-   * Skips pages that fail storage reads (e.g., already closed).
+   * Skips the storage of pages that fail the read (e.g., already closed).
+   * A page whose renderer is stuck past TAB_STORAGE_READ_TIMEOUT_MS does not
+   * hold up `state save` (#3247); see readTabStorage() for what it gets.
    */
   async saveState(): Promise<BrowserState> {
     if (!this.context) throw new Error('Browser not launched');
@@ -1680,13 +1993,7 @@ export class BrowserManager {
 
     for (const [id, page] of this.pages) {
       const url = page.url();
-      let storage = null;
-      try {
-        storage = await page.evaluate(() => ({
-          localStorage: { ...localStorage },
-          sessionStorage: { ...sessionStorage },
-        }));
-      } catch {}
+      const storage = await this.readTabStorage(page, url);
 
       // Capture load-html content so a later context recreation (viewport --scale)
       // can replay it via setTabContent. Never persisted to disk.
@@ -1702,10 +2009,34 @@ export class BrowserManager {
         loadedHtml: loaded?.html,
         loadedHtmlWaitUntil: loaded?.waitUntil,
         owner,
+        device: session?.getDevice() ?? undefined,
+        tabId: id,
       });
     }
 
     return { cookies, pages };
+  }
+
+  /**
+   * One tab's localStorage/sessionStorage for saveState(). A failed read
+   * (closed page, opaque origin) is null. A read that times out returns the
+   * last storage this page gave for the same origin: a periodic
+   * BROWSE_PERSIST_STATE snapshot must not replace good storage on disk with
+   * null just because the page is busy.
+   */
+  private async readTabStorage(page: Page, url: string): Promise<TabStorage | null> {
+    const origin = urlOrigin(url);
+    const read = await withinTabBudget(this.sharedTabRead(page, 'storage', () => page.evaluate(() => ({
+      localStorage: { ...localStorage },
+      sessionStorage: { ...sessionStorage },
+    })).catch(() => null)), TAB_STORAGE_READ_TIMEOUT_MS);
+    if (read === undefined) {
+      const last = this.lastTabStorage.get(page);
+      return last?.origin === origin ? last.storage : null;
+    }
+    if (read) this.lastTabStorage.set(page, { origin, storage: read });
+    else this.lastTabStorage.delete(page);
+    return read;
   }
 
   /**
@@ -1715,6 +2046,7 @@ export class BrowserManager {
    */
   async restoreState(state: BrowserState): Promise<void> {
     if (!this.context) throw new Error('Browser not launched');
+    const startup = new Set(this.context.pages());
 
     // Restore cookies
     if (state.cookies.length > 0) {
@@ -1736,11 +2068,15 @@ export class BrowserManager {
       const newSession = new TabSession(page);
       this.tabSessions.set(id, newSession);
       this.wirePageEvents(page);
+      if (saved.tabId !== undefined) this.restoredTabIds.set(saved.tabId, id);
 
       // Restore tab ownership for the new ID — preserves scoped-agent isolation
       // across context recreation (viewport --scale, user-agent change, handoff).
       if (saved.owner) {
         this.tabOwnership.set(id, saved.owner);
+      }
+      if (saved.device) {
+        await applyDevice(newSession, saved.device).catch((err: any) => console.warn(`[browse] Failed to re-apply device for tab ${id}: ${err.message}`));
       }
 
       if (saved.loadedHtml) {
@@ -1787,11 +2123,17 @@ export class BrowserManager {
     }
 
     // If no pages were saved, create a blank one
-    if (this.pages.size === 0) {
-      await this.newTab();
-    } else {
-      this.activeTabId = activeId ?? [...this.pages.keys()][0];
+    if (this.pages.size === 0) await this.newTab();
+
+    // A new persistent context (the headed handoff window) opens a blank tab of
+    // its own that no saved page maps to; close it, and only it (#4323).
+    const tracked = new Set(this.pages.values());
+    for (const stray of startup) {
+      if (!tracked.has(stray) && stray.url() === 'about:blank') await stray.close().catch(() => {});
     }
+    this.activeTabId = activeId ?? [...this.pages.keys()][0];
+    const scope = this.tabScope.getStore();
+    if (scope && !this.pages.has(this.resolveScopeTab(scope))) scope.tabId = scope.picked = this.activeTabId;
 
     // Clear refs — pages are new, locators are stale
     this.clearRefs();
@@ -1947,6 +2289,7 @@ export class BrowserManager {
    *   If step 2 fails → return error, headless browser untouched
    */
   async handoff(message: string): Promise<string> {
+    if (this.publicOnlyServer !== null) throw new Error("public-only mode cannot hand off to the headed browser yet. fix: run 'browse disconnect' and start browse without --public-only or BROWSE_PUBLIC_ONLY to hand off");
     if (this.handoffPending) return this.handoffPending;
     this.handoffPending = this.promoteToHeaded(message);
     try { return await this.handoffPending; }
@@ -1980,8 +2323,12 @@ export class BrowserManager {
       // Same blink-level stealth flags as launch()/launchHeaded(). Without
       // STEALTH_LAUNCH_ARGS the handed-off browser kept the AutomationControlled
       // tell that the other two paths strip.
-      const launchArgs: string[] = ['--hide-crash-restore-bubble', ...STEALTH_LAUNCH_ARGS, ...buildGStackLaunchArgs()];
-      if (extensionPath) {
+      const launchArgs: string[] = ['--hide-crash-restore-bubble', ...STEALTH_LAUNCH_ARGS, ...buildGStackLaunchArgs(), ...this.proxyLaunchArgs()];
+      if (extensionPath && isCustomChromium()) {
+        // Same rule as launchHeaded(): a build that bakes the extension in
+        // crashes when it is loaded twice.
+        console.log('[browse] Handoff: custom Chromium bakes in the extension — skipping --load-extension');
+      } else if (extensionPath) {
         launchArgs.push(`--disable-extensions-except=${extensionPath}`);
         launchArgs.push(`--load-extension=${extensionPath}`);
         // Auth token is served via POST /extension-token (pinned-origin
@@ -2000,27 +2347,31 @@ export class BrowserManager {
       fs.mkdirSync(userDataDir, { recursive: true });
       cleanSingletonLocks(userDataDir);
 
-      // Self-heal probe (#2242): handoff always launches the Playwright-cache
-      // bundle (this launchPersistentContext call passes no executablePath),
-      // so a bundle poisoned by the old in-place rebrand would GPU-crash here
-      // exactly like launchHeaded(). Same probe, same contract: a
-      // GSTACK_CHROMIUM_PATH bundle is never passed in. The rethrown typed
-      // error surfaces through the outer catch as the actionable
-      // "Cannot open headed browser" message, headless browser untouched.
-      try {
-        probePoisonedChromiumBundle(chromium.executablePath());
-      } catch (err: unknown) {
-        if (err instanceof PoisonedBundleError) throw err;
-        // Probe failures (no bundle yet, EACCES) fall through to launch.
+      // #3907: same custom-binary support as launch()/launchHeaded().
+      const executablePath = process.env.GSTACK_CHROMIUM_PATH || undefined;
+
+      // Self-heal probe (#2242): without a custom path, handoff launches the
+      // Playwright-cache bundle, so a bundle poisoned by the old in-place
+      // rebrand would GPU-crash here exactly like launchHeaded(). Same probe,
+      // same contract: a GSTACK_CHROMIUM_PATH bundle is never probed. The
+      // rethrown typed error surfaces through the outer catch as the
+      // actionable "Cannot open headed browser" message, headless browser
+      // untouched.
+      if (!executablePath) {
+        try {
+          probePoisonedChromiumBundle(chromium.executablePath());
+        } catch (err: unknown) {
+          if (err instanceof PoisonedBundleError) throw err;
+          // Probe failures (no bundle yet, EACCES) fall through to launch.
+        }
       }
 
       // T1: same automation-tell-stripping defaults as launchHeaded().
       // The handoff path (headless → headed re-launch) takes the same
       // anti-detection posture.
       const { STEALTH_IGNORE_DEFAULT_ARGS } = await import('./stealth');
-      // XProtect self-heal wrapper (P0 #2554): handoff always launches the
-      // Playwright-cache bundle (no executablePath), so the heal applies
-      // exactly as in launch()/launchHeaded().
+      // XProtect self-heal wrapper (P0 #2554), scoped exactly as in
+      // launch()/launchHeaded(): never heals a GSTACK_CHROMIUM_PATH bundle.
       newContext = await launchWithXProtectHeal(() => chromium.launchPersistentContext(userDataDir, {
         headless: false,
         ...(this.xvfb ? { env: { ...process.env, DISPLAY: this.xvfb.display } } : {}),
@@ -2034,10 +2385,11 @@ export class BrowserManager {
         chromiumSandbox: shouldEnableChromiumSandbox(),
         args: launchArgs,
         viewport: null,
+        ...(executablePath ? { executablePath } : {}),
         ...(this.proxyConfig ? { proxy: this.proxyConfig } : {}),
         ignoreDefaultArgs: STEALTH_IGNORE_DEFAULT_ARGS,
         timeout: 15000,
-      }));
+      }), { usesCustomExecutable: Boolean(executablePath) }).catch(explainSandboxFailure);
       if (this.closing) {
         await newContext.close().catch(() => {});
         throw new Error('Browser is shutting down');
@@ -2149,7 +2501,7 @@ export class BrowserManager {
   }
 
   getFailureHint(): string | null {
-    if (this.consecutiveFailures >= 3 && !this.isHeaded) {
+    if (this.consecutiveFailures >= 3 && !this.isHeaded && this.publicOnlyServer === null) {
       return `HINT: ${this.consecutiveFailures} consecutive failures. Consider using 'handoff' to let the user help.`;
     }
     return null;
@@ -2183,6 +2535,7 @@ export class BrowserManager {
     this.navigationGuards.set(page, guard);
     page.on('request', (req) => {
       if (!req.isNavigationRequest()) return;
+      if (this.publicOnlyGuarded && req.frame() !== page.mainFrame()) return; // #4812: the guard refuses a frame's connection; blanking the tab would let any page hide itself
       const check: Promise<void> = blockedNavigationReason(req.url()).then(async (reason) => {
         if (!reason || page.isClosed()) return;
         guard.blocked = reason;
@@ -2208,14 +2561,40 @@ export class BrowserManager {
   // ─── Console/Network/Dialog/Ref Wiring ────────────────────
   private wirePageEvents(page: Page) {
     const pages = this.pages;
+    const pendingPageTabIds = this.pendingPageTabIds;
     const tabSessions = this.tabSessions;
+    const pendingRequests = new Map<Request, NetworkEntry>();
+    const getPageTabId = (): number | undefined => {
+      for (const [id, p] of pages) {
+        if (p === page) return id;
+      }
+      return pendingPageTabIds.get(page);
+    };
+    const formatPageError = (err: unknown): string => {
+      if (err instanceof Error) {
+        if (err.name && err.message && !err.message.startsWith(err.name)) {
+          return `${err.name}: ${err.message}`;
+        }
+        return err.message || err.name || String(err);
+      }
+      if (err && typeof err === 'object' && typeof (err as { message?: unknown }).message === 'string') {
+        const name = typeof (err as { name?: unknown }).name === 'string' ? (err as { name: string }).name : '';
+        const msg = (err as { message: string }).message;
+        return name && msg && !msg.startsWith(name) ? `${name}: ${msg}` : (msg || name);
+      }
+      return String(err);
+    };
     this.guardNavigations(page);
     // Track tab close — remove from pages and sessions maps, switch to another tab
     page.on('close', () => {
+      pendingPageTabIds.delete(page);
+      pendingRequests.clear();
       for (const [id, p] of pages) {
         if (p === page) {
           pages.delete(id);
           tabSessions.delete(id);
+          this.runCodeLeases.delete(id);
+          this.quarantinedTabs.delete(id);
           console.log(`[browse] Tab closed (id=${id}, remaining=${pages.size})`);
           // If the closed tab was active, switch to another
           const remaining = [...pages.keys()];
@@ -2247,6 +2626,20 @@ export class BrowserManager {
 
     // ─── Dialog auto-handling (prevents browser lockup) ─────
     page.on('dialog', async (dialog) => {
+      let owningTabId: number | null = null;
+      for (const [id, p] of this.pages.entries()) {
+        if (p === page) { owningTabId = id; break; }
+      }
+      if (owningTabId !== null && this.isRunCodeWorkerActive(owningTabId)) {
+        addDialogEntry({
+          timestamp: Date.now(),
+          type: dialog.type(),
+          message: dialog.message(),
+          defaultValue: dialog.defaultValue() || undefined,
+          action: 'delegated',
+        });
+        return;
+      }
       const entry: DialogEntry = {
         timestamp: Date.now(),
         type: dialog.type(),
@@ -2254,6 +2647,7 @@ export class BrowserManager {
         defaultValue: dialog.defaultValue() || undefined,
         action: this.dialogAutoAccept ? 'accepted' : 'dismissed',
         response: this.dialogAutoAccept ? (this.dialogPromptText ?? undefined) : undefined,
+        tabId: getPageTabId(),
       };
       addDialogEntry(entry);
 
@@ -2273,28 +2667,40 @@ export class BrowserManager {
         timestamp: Date.now(),
         level: msg.type(),
         text: msg.text(),
+        tabId: getPageTabId(),
+      });
+    });
+
+    page.on('pageerror', (err) => {
+      addConsoleEntry({
+        timestamp: Date.now(),
+        level: 'error',
+        text: `[pageerror] ${formatPageError(err)}`,
+        tabId: getPageTabId(),
       });
     });
 
     page.on('request', (req) => {
-      addNetworkEntry({
+      const entry: NetworkEntry = {
         timestamp: Date.now(),
         method: req.method(),
         url: req.url(),
-      });
+        tabId: getPageTabId(),
+      };
+      pendingRequests.set(req, entry);
+      if (pendingRequests.size > 50_000) {
+        const oldest = pendingRequests.keys().next().value;
+        if (oldest !== undefined) pendingRequests.delete(oldest);
+      }
+      addNetworkEntry(entry);
     });
 
     page.on('response', (res) => {
-      // Find matching request entry and update it (backward scan)
-      const url = res.url();
-      const status = res.status();
-      for (let i = networkBuffer.length - 1; i >= 0; i--) {
-        const entry = networkBuffer.get(i);
-        if (entry && entry.url === url && !entry.status) {
-          networkBuffer.set(i, { ...entry, status, duration: Date.now() - entry.timestamp });
-          break;
-        }
-      }
+      const req = typeof res.request === 'function' ? res.request() : undefined;
+      const entry = req ? pendingRequests.get(req) : undefined;
+      if (!entry) return;
+      entry.status = res.status();
+      entry.duration = Date.now() - entry.timestamp;
     });
 
     // Capture response sizes via requestfinished — but DO NOT call
@@ -2312,23 +2718,26 @@ export class BrowserManager {
     // stretch goal — would reduce per-page listener count from N to 1
     // via Target.setAutoAttach) is deferred. TODOS.md tracks it.
     page.on('requestfinished', async (req) => {
+      const entry = pendingRequests.get(req);
       try {
         const sizes = await req.sizes().catch(() => null);
-        if (!sizes) return;
-        const url = req.url();
-        const size = sizes.responseBodySize ?? 0;
-        for (let i = networkBuffer.length - 1; i >= 0; i--) {
-          const entry = networkBuffer.get(i);
-          if (entry && entry.url === url && !entry.size) {
-            networkBuffer.set(i, { ...entry, size });
-            break;
-          }
-        }
+        if (!sizes || !entry) return;
+        entry.size = sizes.responseBodySize ?? 0;
       } catch {
         // Best-effort: requestfinished fires for aborted/cached requests too,
         // where sizes() is unavailable. Missing size is acceptable; an
         // unbounded throw would noise the console for every cache hit.
+      } finally {
+        pendingRequests.delete(req);
       }
+    });
+
+    page.on('requestfailed', (req) => {
+      const entry = pendingRequests.get(req);
+      pendingRequests.delete(req);
+      if (!entry) return;
+      entry.duration = Date.now() - entry.timestamp;
+      entry.failure = (typeof req.failure === 'function' ? req.failure()?.errorText : undefined) || 'failed';
     });
   }
 }

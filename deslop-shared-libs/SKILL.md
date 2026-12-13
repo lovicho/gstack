@@ -1,7 +1,7 @@
 ---
 name: deslop-shared-libs
 version: 1.0.0
-description: Find worthwhile shared-code extractions in recent work. (gstack)
+description: "Find duplicated utilities and deduplicate shared code in recent work (report-only). Use for: find code worth sharing. (gstack)"
 allowed-tools:
   - Bash
   - Read
@@ -14,19 +14,14 @@ triggers:
 <!-- AUTO-GENERATED from SKILL.md.tmpl — do not edit directly -->
 <!-- Regenerate: bun run gen:skill-docs -->
 
-
-## When to invoke this skill
-
-Use for
-/deslop-shared-libs, $deslop-shared-libs, or requests to find code worth sharing.
-Recommendations only.
-
 # Find code worth sharing
 
 Find up to five new opportunities to share code, then recommend the best three.
 Favor areas people are actively changing and changes that delete more code than
 they add. Fewer findings, including none, are valid; never invent callers to fill
-a quota.
+a quota. When the target repository or module is already lean and well-factored,
+bail out cleanly with zero recommendations rather than proposing high-churn
+extractions for negligible structural gain.
 
 ## Scope and read-only boundary
 

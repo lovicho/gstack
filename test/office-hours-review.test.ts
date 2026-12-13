@@ -9,6 +9,7 @@ import {
 } from '../lib/office-hours-review';
 import { parseSpecFixes, verifySpecFixesAtCap, renderSpecCap } from '../lib/spec-review-cap';
 import { expectMentions } from './helpers/prompt-structure';
+import { copyOfficeHoursFormatter } from './helpers/office-hours-formatter-fixture';
 
 const cli = path.resolve(import.meta.dir, '../bin/gstack-office-hours-review');
 function review(round = 1, count = 1, severity: 'blocking' | 'minor' = 'blocking'): OfficeHoursReview {
@@ -106,6 +107,48 @@ describe('office-hours prepared reviewer input', () => {
     expect(prompt).toContain("'The Assignment'");
     expectMentions(prompt, [['not', 'confirmation', 'findings']], 'prompt');
   });
+  test('Clarity dimension checks cold-reader self-containment and preserves the 5-dimension schema', () => {
+    const round1Prompt = renderOfficeHoursReviewerPrompt({ document: '/tmp/design.md', verdictPath: '/tmp/reviews/round-1.json' });
+    const round2Prompt = renderOfficeHoursReviewerPrompt({
+      document: '/tmp/design.md',
+      verdictPath: '/tmp/reviews/round-2.json',
+      previous: review(1, 1),
+      changes: '+Clarified retry behavior.',
+    });
+    for (const prompt of [round1Prompt, round2Prompt]) {
+      const clarityLine = prompt.split('\n').find(line => line.startsWith('3. **Clarity**'));
+      expect(clarityLine).toBeDefined();
+      expect(clarityLine).toContain('decisions and rationale clear enough for user approval and the next engineering review');
+      expect(clarityLine).toContain('open discovery questions distinguished from committed behavior');
+      expect(clarityLine).toContain('Flag ambiguous or missing behavior in the chosen approach.');
+      expect(clarityLine).toContain('zero chat history');
+      expect(clarityLine).toContain('session-history leakage');
+      expect(clarityLine).toContain('"as discussed"');
+      expect(clarityLine).toContain('"the previous approach"');
+      expect(clarityLine).toContain('unexplained shorthand or acronyms');
+      expect(clarityLine).toContain('narration of how the chat evolved instead of the current target design');
+      expect(clarityLine).toContain('missing context a reader with only this document needs to understand or implement the design');
+    }
+
+    expect([...OFFICE_HOURS_DIMENSIONS]).toEqual(['completeness', 'consistency', 'clarity', 'scope', 'feasibility']);
+    const clarityVerdict: OfficeHoursReview = {
+      version: 2,
+      round: 1,
+      document: '/tmp/design.md',
+      quality_score: 7,
+      dimensions: { completeness: 'PASS', consistency: 'PASS', clarity: 'ISSUES', scope: 'PASS', feasibility: 'PASS' },
+      findings: [{
+        id: 'R1-1',
+        dimension: 'clarity',
+        severity: 'blocking',
+        changed_text: null,
+        problem: 'The Recommended Approach refers to "the previous approach" without stating the chosen behavior.',
+        remedy: 'State the selected sync behavior directly so a cold reader needs no chat history.',
+      }],
+      prior: [],
+    };
+    expect(validateOfficeHoursReview(clarityVerdict)).toEqual(clarityVerdict);
+  });
   test('first review has explicit absent prior evidence; terminal outcomes cannot prepare another review', () => {
     const options = { document: '/tmp/design.md', verdictPath: '/tmp/reviews/round-1.json' };
     expect(preceding(renderOfficeHoursReviewerPrompt(options))).toBe(null);
@@ -157,6 +200,12 @@ describe('office-hours severity-based convergence', () => {
     expect(prompt).toMatch(/- \*\*blocking\*\*: a contradiction;[^\n]+Example:/);
     expect(prompt).toMatch(/- \*\*minor\*\*: clarity, wording, or polish[^\n]+Example:/);
     expect(prompt).toMatch(/never relabel it minor/);
+  });
+
+  test('a seal error is corrected by rewriting the whole verdict, never by Edit (ohsl flaky ledger 2026-10-19)', () => {
+    const prompt = renderOfficeHoursReviewerPrompt({ document: '/tmp/design.md', verdictPath: '/tmp/round-1.json' });
+    expect(prompt).toContain('Never use Edit on any file, your verdict file included');
+    expect(prompt).toMatch(/If it reports an error, Write the complete corrected JSON to the same path \(never Edit[^)]*\) and run the same command again\./);
   });
 });
 
@@ -637,4 +686,18 @@ describe('office-hours review CLI', () => {
       expect(fs.readFileSync(data.artifacts[0], 'utf8')).toBe(before);
     }
   }));
+});
+
+describe('office-hours formatter fixture copy', () => {
+  test('the copied formatter loads every local module it imports (marathon 39032308051)', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'office-hours-formatter-copy-'));
+    try {
+      const formatter = copyOfficeHoursFormatter(dir);
+      const result = Bun.spawnSync([process.execPath, formatter], { cwd: dir, stdout: 'pipe', stderr: 'pipe', timeout: 5000 });
+      expect(result.stderr.toString()).not.toContain('Cannot find module');
+      expect(result.stderr.toString()).toContain('gstack-office-hours-review: usage:');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

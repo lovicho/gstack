@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null
 /**
  * Test-code type-debt ratchet: `bun run typecheck:test [--write-baseline]`.
  *
@@ -11,7 +11,7 @@
  * Fixing one error and adding an identical-message error in the same file is
  * the one substitution this cannot see.
  */
-import { spawnSync } from 'node:child_process';
+import { spawnSync } from '../lib/spawn-sync';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 

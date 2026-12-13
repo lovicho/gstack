@@ -5,6 +5,14 @@ import { spawnSync } from 'node:child_process';
 import { atomicWriteSync } from './fs-atomic';
 import { qaDeadlineStatus, readQaDeadline, runQaDeadlineCommand, runQaWindowsWorker, startQaDeadline, withQaReceiptOutput } from './qa-deadline';
 import { scan } from './redact-engine';
+import {
+  SafeReportRootError,
+  assertOwnedPath,
+  assertSafeReportRoot,
+  ensureGitExcludedTmpSubdir,
+  ensurePrivateDirectory,
+  readOwnedRegularFile,
+} from './safe-report-root';
 
 const object = (value: unknown): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
@@ -20,41 +28,23 @@ function id(value: string): string {
   return value;
 }
 
-export function qaEvidenceRoot(value: string): string {
-  const root = path.resolve(value);
-  if (!value || value.includes('\0') || value.split(/[\\/]/).includes('..') || root === path.parse(root).root
-    || fs.realpathSync(root) !== root || !fs.lstatSync(root).isDirectory()
-    || (process.getuid && fs.lstatSync(root).uid !== process.getuid())) throw new QaEvidenceError('Invalid report root');
-  let current = root;
-  while (current !== path.parse(current).root) {
-    if (fs.lstatSync(current).isSymbolicLink()) throw new QaEvidenceError('Linked report root');
-    current = path.dirname(current);
+function wrapRootError<T>(fn: () => T): T {
+  try { return fn(); } catch (error) {
+    if (error instanceof SafeReportRootError) throw new QaEvidenceError(error.message);
+    throw error;
   }
-  return root;
+}
+
+export function qaEvidenceRoot(value: string): string {
+  return wrapRootError(() => assertSafeReportRoot(value));
 }
 
 function owned(root: string, value: string): string {
-  const target = path.resolve(root, value);
-  if (!value || value.includes('\0') || value.split(/[\\/]/).includes('..') || !target.startsWith(root + path.sep)) throw new QaEvidenceError('Source must be inside the report root');
-  let current = root;
-  for (const part of path.relative(root, target).split(path.sep)) {
-    current = path.join(current, part);
-    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
-    if (stat && (stat.isSymbolicLink() || (!stat.isDirectory() && (!stat.isFile() || stat.nlink !== 1)))) throw new QaEvidenceError('Linked or nonregular evidence path');
-    if (stat && process.getuid && stat.uid !== process.getuid()) throw new QaEvidenceError('Evidence path has a different owner');
-  }
-  return target;
+  return wrapRootError(() => assertOwnedPath(root, value));
 }
 
 function read(root: string, name: string): Buffer {
-  const target = owned(root, name);
-  const fd = fs.openSync(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
-  try {
-    const stat = fs.fstatSync(fd);
-    const current = fs.lstatSync(target);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.ino !== current.ino || stat.dev !== current.dev) throw new QaEvidenceError('Changed evidence source');
-    return fs.readFileSync(fd);
-  } finally { fs.closeSync(fd); }
+  return wrapRootError(() => readOwnedRegularFile(root, name));
 }
 
 function decode(bytes: Buffer): string {
@@ -62,12 +52,7 @@ function decode(bytes: Buffer): string {
 }
 
 function privateDirectory(root: string, name: string, exclusive = false): string {
-  const target = owned(root, name);
-  try { fs.mkdirSync(target, { mode: 0o700 }); }
-  catch (error) { if (exclusive || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-  const stat = fs.lstatSync(target);
-  if (!stat.isDirectory() || (process.platform !== 'win32' && (stat.mode & 0o777) !== 0o700)) throw new QaEvidenceError('Evidence directory must be private');
-  return target;
+  return wrapRootError(() => ensurePrivateDirectory(root, name, exclusive));
 }
 
 function publish(root: string, name: string, value: unknown): string {
@@ -138,12 +123,37 @@ function completeReceipts(root: string): Record<string, any>[] {
 const completeCaptures = (root: string): string[] => completeReceipts(root).map(receipt => receipt.id);
 const latestCompleteCapture = (root: string): string | undefined => completeCaptures(root).at(-1);
 
-/** Required native probes the caller declared (GSTACK_QA_REQUIRED_PROBES, a JSON array of child commands) that no complete capture has run yet. Informational only. */
+function latestMtimeMs(target: string): number {
+  let stat: fs.Stats;
+  try { stat = fs.lstatSync(target); } catch { return 0; }
+  if (!stat.isDirectory()) return stat.mtimeMs;
+  return Math.max(stat.mtimeMs, ...fs.readdirSync(target).map(name => latestMtimeMs(path.join(target, name))));
+}
+
+/**
+ * Earliest start time a capture needs to count toward required probes. The caller
+ * may declare GSTACK_QA_REQUIRED_AFTER_EDIT={"paths":[absolute paths],"since":ISO}:
+ * only captures started after the last edit under those paths count, and none
+ * count before the first edit after since. Without it every capture counts.
+ */
+function requiredBoundaryMs(): number {
+  let declared: unknown;
+  try { declared = JSON.parse(process.env.GSTACK_QA_REQUIRED_AFTER_EDIT ?? 'null'); } catch { return Infinity; }
+  if (declared === null) return -Infinity;
+  if (!object(declared) || !Array.isArray(declared.paths) || !declared.paths.every(item => typeof item === 'string' && path.isAbsolute(item))
+    || !Number.isFinite(Date.parse(declared.since))) return Infinity;
+  const edited = Math.max(0, ...declared.paths.map(latestMtimeMs));
+  return edited > Date.parse(declared.since) ? Math.floor(edited) : Infinity;
+}
+
+/** Required native probes the caller declared (GSTACK_QA_REQUIRED_PROBES, a JSON array of child commands) that no counted complete capture has run yet. Informational only. */
 function requiredRemaining(root: string): { requiredRemaining?: string[] } {
   let required: unknown;
   try { required = JSON.parse(process.env.GSTACK_QA_REQUIRED_PROBES ?? 'null'); } catch { return {}; }
   if (!Array.isArray(required) || !required.every(item => typeof item === 'string')) return {};
-  const run = new Set(completeReceipts(root).map(receipt => Array.isArray(receipt.argv) ? receipt.argv.join(' ') : ''));
+  const boundary = requiredBoundaryMs();
+  const run = new Set(completeReceipts(root).filter(receipt => Date.parse(receipt.startedAt) >= boundary)
+    .map(receipt => Array.isArray(receipt.argv) ? receipt.argv.join(' ') : ''));
   return { requiredRemaining: required.filter(command => !run.has(command)) };
 }
 
@@ -360,10 +370,21 @@ function materialize(root: string, source: string) {
   const sha256 = publish(root, 'evidence.json', { ...annotations, evidence, learning, verdict });
   return { action: 'materialize', status: 'complete', sha256, annotationsSha256: hash(bytes), exitCode: 0, verdict,
     reportLinks: notes.map(note => `[checkpoint ${note.name.slice(12, 15)}](${note.name})`),
-    next: `Include every reportLinks entry in the Markdown report, and report the overall status as ${verdict.status}${verdict.open.length ? ` (open: ${verdict.open.join('; ')})` : ''}; this verdict is final for this report root.` };
+    next: `Include every reportLinks entry in the Markdown report, and report the overall status as ${verdict.status}${verdict.open.length ? ` (open: ${verdict.open.join('; ')})` : ''}; this verdict is final. Next, write the Markdown report beside evidence.json.` };
 }
 
-const QA_EVIDENCE_USAGE = 'capture ROOT ID [--public] --deadline FILE|--timeout-ms MS [--after PREVIOUS_CAPTURE --hypothesis TEXT] -- COMMAND ARGS (--after publishes checkpoint ID linking PREVIOUS_CAPTURE to this probe; required after the first complete capture unless a checkpoint was published) | checkpoint ROOT ID CAPTURE OBSERVATION_COMMAND HYPOTHESIS NEXT_COMMAND | checkpoint ROOT ID INTENT_FILE | materialize ROOT ANNOTATIONS (annotations: {evidence: [{capture, command, contract, expected, classification: pass|superseded|product-defect|fail|setup-blocked|blocked|inconclusive}], limits: [..]}; revision, runtime, cwd and learning are filled in)';
+/** A fresh report root for caller QA (/review and /ship) under the repository's git-excluded .gstack/tmp/qa-reports, so probes never change the reviewed tree. */
+function reportDir(): Record<string, any> {
+  const { parent } = wrapRootError(() => ensureGitExcludedTmpSubdir('qa-reports'));
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+  for (let n = 1; ; n++) {
+    const dir = path.join(parent, `run-${stamp}${n > 1 ? `-${n}` : ''}`);
+    try { fs.mkdirSync(dir, { mode: 0o700 }); } catch (error: any) { if (error?.code === 'EEXIST') continue; throw error; }
+    return { action: 'report-dir', status: 'complete', reportDir: qaEvidenceRoot(dir), exitCode: 0 };
+  }
+}
+
+const QA_EVIDENCE_USAGE = 'report-dir (prints a fresh git-excluded report root for /review and /ship QA) | capture ROOT ID [--public] --deadline FILE|--timeout-ms MS [--after PREVIOUS_CAPTURE --hypothesis TEXT] -- COMMAND ARGS (--after publishes checkpoint ID linking PREVIOUS_CAPTURE to this probe; required after the first complete capture unless a checkpoint was published) | checkpoint ROOT ID CAPTURE OBSERVATION_COMMAND HYPOTHESIS NEXT_COMMAND | checkpoint ROOT ID INTENT_FILE | materialize ROOT ANNOTATIONS (annotations: {evidence: [{capture, command, contract, expected, classification: pass|superseded|product-defect|fail|setup-blocked|blocked|inconclusive}], limits: [..]}; revision, runtime, cwd and learning are filled in)';
 
 export async function qaEvidenceMain(args: string[]): Promise<number> {
   return withQaReceiptOutput(false, 'qa-evidence-receipt', value => value.event === 'observation'
@@ -373,6 +394,12 @@ export async function qaEvidenceMain(args: string[]): Promise<number> {
       const [action, reportRoot, ...rest] = args;
       if (action === '--help' && args.length === 1) {
         emit('stdout', { action: 'help', status: 'complete', usage: QA_EVIDENCE_USAGE, exitCode: 0 });
+        return 0;
+      }
+      if (action === 'report-dir' && args.length === 1) {
+        let created: Record<string, any>;
+        try { created = reportDir(); } catch (error: any) { throw error instanceof QaEvidenceError ? error : new QaEvidenceError(`report-dir failed: ${error?.code ?? 'unknown error'}`); }
+        emit('stdout', created);
         return 0;
       }
       const root = qaEvidenceRoot(reportRoot);

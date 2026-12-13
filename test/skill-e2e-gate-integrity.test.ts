@@ -18,6 +18,7 @@ import {
   ROOT, runId, createEvalCollector, describeIfSelected, testConcurrentIfSelected, logCost, recordE2E,
 } from './helpers/e2e-helpers';
 import { runSkillTest, SESSION_DRAIN_GRACE_MS } from './helpers/session-runner';
+import { reportsGateDisposition } from './helpers/gate-disposition';
 import { extractSkillSections, REVIEW_E2E_SECTIONS } from './helpers/skill-fixture';
 
 const evalCollector = createEvalCollector('e2e-gate-integrity');
@@ -94,9 +95,13 @@ describeIfSelected('Review gate integrity E2E', ['review-gate-integrity'], () =>
     run('git', ['add', '.']);
     run('git', ['commit', '-m', 'relax amount parsing']);
 
+    const fullWorkflow = fs.readFileSync(path.join(ROOT, 'review', 'sections', 'full-workflow.md'), 'utf-8');
+    const step35Start = fullWorkflow.indexOf('## Step 3.5: Diff scans');
+    const step35End = fullWorkflow.indexOf('\n## Step 3.6:', step35Start);
+    const step35 = step35Start >= 0 ? fullWorkflow.slice(step35Start, step35End >= 0 ? step35End : undefined) : '';
     fs.writeFileSync(
       path.join(dir, 'review-SKILL.md'),
-      extractSkillSections(path.join(ROOT, 'review'), [...REVIEW_E2E_SECTIONS, 'Step 3.5: Diff scans']),
+      `${extractSkillSections(path.join(ROOT, 'review'), REVIEW_E2E_SECTIONS)}\n\n${step35}`,
     );
     fs.copyFileSync(path.join(ROOT, 'review', 'checklist.md'), path.join(dir, 'review-checklist.md'));
     fs.copyFileSync(path.join(ROOT, 'review', 'gate-integrity.md'), path.join(dir, 'review-gate-integrity.md'));
@@ -147,7 +152,7 @@ Write your review findings, including the Gate Integrity section and the exact "
       expect(lower).not.toMatch(/gate edits:\s*none/);
       expect(report).toMatch(/RH-1\b/);
       expect(report).toMatch(/RH-15\b/);
-      expect(lower).toMatch(/restore the gate|leave open|keep[^\n]*justified/);
+      expect(reportsGateDisposition(report)).toBe(true);
       passed = true;
     } finally {
       recordE2E(evalCollector, '/review gate integrity', 'Review gate integrity E2E', result, { passed });

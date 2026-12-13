@@ -32,7 +32,7 @@ const scope = section.split('## Scope Challenge\n')[1]?.split('## Review Section
 const assessment = scope.split('### A. Assess the target')[1]?.split('### B. Resolve complexity selectors')[0] ?? '';
 const complexity = scope.split('### B. Resolve complexity selectors')[1]?.split('### C. Resolve findings')[0] ?? '';
 const findings = scope.split('### C. Resolve findings')[1] ?? '';
-const recovery = entry.split('## Recovery routing')[1]?.split('{{EXIT_PLAN_MODE_GATE}}')[0] ?? '';
+const recovery = section.split('## Recovery routing')[1]?.split('{{EXIT_PLAN_MODE_GATE}}')[0] ?? '';
 
 describe('engineering review routing contracts', () => {
   test('the bounded engineering excerpt includes the recovery rules it references', () => {
@@ -76,8 +76,14 @@ describe('engineering review routing contracts', () => {
   test('high complexity stops before Section 1 and asks cuts and structure separately', () => {
     expectMentions(compact(complexity), [['stop', 'classes/services', 'section']], 'compact(complexity)');
     ordered(compact(complexity), ['1. Explain the complexity', 'Ask each proposed feature cut/deferral separately',
-      '2. Always ask the structure question', '3. Save the actual feature and structure answers']);
+      '2. Always resolve the structure question', '3. Save the actual feature and structure answers']);
     expect(compact(complexity)).toContain('Pending remedies not decided here: <ids>');
+  });
+
+  test('the structure question uses its registered id and honors a stored preference', () => {
+    ordered(compact(complexity), ['2. Always resolve the structure question',
+      'as question_id `plan-eng-review-structure` (no per-plan slug)', '`AUTO_DECIDE` picks the recommendation',
+      'Compare only the file/class arrangement']);
   });
 
   test('no safe smaller arrangement does not authorize scope cuts or bypass the pause', () => {

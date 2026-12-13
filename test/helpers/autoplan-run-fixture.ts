@@ -10,7 +10,7 @@ import * as path from 'node:path';
 export const ROOT = path.resolve(import.meta.dir, '..', '..');
 export const AUTOPLAN = path.join(ROOT, 'bin', 'gstack-autoplan');
 export const REVIEWER = path.join(ROOT, 'test', 'fixtures', 'multi-agent-wave', 'fixture-reviewer.ts');
-export const WAVE_PLAN = path.join(ROOT, 'docs', 'designs', 'MULTI_AGENT_WAVE_2026_10_10.md');
+export const WAVE_PLAN = path.join(ROOT, 'docs', 'archive', 'MULTI_AGENT_WAVE_2026_10_10.md');
 
 export const SMALL_PLAN = `# Retry backoff for the webhook worker
 
@@ -29,6 +29,8 @@ export function env(extra: Record<string, string> = {}): Record<string, string> 
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined) out[k] = v;
   out.GSTACK_EPHEMERAL = '1';
+  // The run record's guard line follows the host (lib/autoplan-guard-status.ts); keep it the CI host's.
+  delete out.CLAUDECODE; delete out.GSTACK_ACTIVE_HOST;
   // The runner's default kind; spelled through the bin's own flag table so the
   // free-suite environment scan (test/gstack-session-kind.test.ts) stays clean.
   out[SESSION_KIND_VAR] = RUNNER_KIND;
@@ -49,6 +51,25 @@ export function readRun(out: string): any {
 export function journal(out: string): any[] {
   return fs.readFileSync(path.join(out, 'attempts.jsonl'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));
 }
+/** The result path the open (else the latest) attempt of a voice owns: `<phase>-<voice>.<attempt>.md`. */
+export function resultOf(out: string, phase: string, voice: 'native' | 'outside'): string {
+  const attempts: Array<{ state: string; result: string }> = readRun(out).phases[phase]?.[voice]?.attempts ?? [];
+  const attempt = attempts.find(a => a.state === 'dispatched' || a.state === 'execution_unknown') ?? attempts[attempts.length - 1];
+  if (!attempt) throw new Error(`${phase} ${voice} has no attempt in ${out}`);
+  return attempt.result;
+}
+/** The sealed copy a completed voice is bound to. */
+export const boundOf = (out: string, phase: string, voice: 'native' | 'outside'): string => path.join(out, readRun(out).phases[phase][voice].output);
+/**
+ * A `rec`/`all` reply that carries every open Critical/High finding item into the build (`<id>b`, no plan change),
+ * so a test about another gate mechanism keeps its flow; `extra` tokens are appended to the except list.
+ */
+export function recCarrying(out: string, base = 'all', extra: string[] = []): string {
+  const carry = (JSON.parse(fs.readFileSync(path.join(out, 'gate.json'), 'utf8')).items as Array<{ id: string; finding?: string[] }>).filter(i => i.finding).map(i => `${i.id}b`);
+  const tokens = [...carry, ...extra];
+  return tokens.length ? `${base} except ${tokens.join(' ')}` : base;
+}
+
 export function attemptsOf(out: string, phase: string): { native: string; outside: string } {
   const run = readRun(out);
   return { native: run.phases[phase].native.attempt, outside: run.phases[phase].outside.attempt };
@@ -60,13 +81,15 @@ export interface PhaseRunOptions { nativeModel?: string; outsideModel?: string; 
 export function runPhase(out: string, phase: string, o: PhaseRunOptions = {}): { next: SpawnSyncReturns<string>; native: SpawnSyncReturns<string>; outside: SpawnSyncReturns<string> } {
   const next = autoplan(['next', '--out', out]);
   if (next.status !== 0) throw new Error(`next failed: ${next.stderr}\n${next.stdout}`);
-  for (const voice of ['native', 'outside'] as const) {
+  const outsideDisabled = readRun(out).phases[phase]?.outside?.status === 'disabled';
+  for (const voice of outsideDisabled ? ['native'] as const : ['native', 'outside'] as const) {
     const r = review(path.join(out, `${phase}-${voice}-prompt.md`), o.breakVoice === voice && o.breakKind ? { FIXTURE_BREAK: o.breakKind } : {});
     if (r.status !== 0) throw new Error(`fixture reviewer failed: ${r.stderr}`);
   }
   const ids = attemptsOf(out, phase);
-  const native = autoplan(['submit', '--out', out, '--phase', phase, '--voice', 'native', '--result', path.join(out, `${phase}-native.md`), '--model', o.nativeModel ?? 'anthropic/claude-opus-4-7', '--attempt', ids.native, '--runner', 'host-subagent']);
-  const outside = autoplan(['submit', '--out', out, '--phase', phase, '--voice', 'outside', '--result', path.join(out, `${phase}-outside.md`), '--model', o.outsideModel ?? 'openai/gpt-6-astra', '--attempt', ids.outside, '--runner', 'host-subagent', ...(o.reconcile ? ['--reconcile', o.reconcile] : [])]);
+  const native = autoplan(['submit', '--out', out, '--phase', phase, '--voice', 'native', '--result', resultOf(out, phase, 'native'), '--model', o.nativeModel ?? 'anthropic/claude-opus-4-7', '--attempt', ids.native, '--runner', 'host-subagent']);
+  if (outsideDisabled) return { next, native, outside: native };
+  const outside = autoplan(['submit', '--out', out, '--phase', phase, '--voice', 'outside', '--result', resultOf(out, phase, 'outside'), '--model', o.outsideModel ?? 'openai/gpt-6-astra', '--attempt', ids.outside, '--runner', 'host-subagent', ...(o.reconcile ? ['--reconcile', o.reconcile] : [])]);
   return { next, native, outside };
 }
 

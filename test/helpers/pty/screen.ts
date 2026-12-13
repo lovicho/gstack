@@ -7,6 +7,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { currentFilePermissionTarget, currentBashPermissionCard, currentReadPermissionCard, currentWebFetchPermissionCard, hasCurrentBashPermissionHeading, hasCurrentReadPermissionHeading, hasCurrentWebFetchPermissionHeading } from '../plan-skill-questions';
 import { createRequire } from 'node:module';
+import { CREDENTIAL_REJECTION } from '../session-ledger';
 
 /** The existing xterm package ships this headless source beside its browser bundle. */
 let terminalConstructor: Promise<any> | undefined;
@@ -159,6 +160,7 @@ export async function createPtyScreen(cols: number, rows: number,
 /** Strip ANSI escapes for pattern-matching against visible text. */
 export function stripAnsi(s: string): string {
   return s
+    .replace(/\x1b\[\?25[hl]/g, '')
     .replace(/\x1b\[[\d;]*[a-zA-Z]/g, '')
     .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '')
     .replace(/\x1b[()][AB012]/g, '')
@@ -412,7 +414,7 @@ export function isNumberedOptionListVisible(visible: string): boolean {
 }
 
 /** Start of the CLI's public "API Error:" panel. The native AUQ capture reads the same panel. */
-export const API_ERROR_PANEL = /(?:^|\n)[\t │┃]*(?:[⎿●⏺]\s*)?API Error:/i;
+export const API_ERROR_PANEL = /(?:^|\n)[\t │┃]*(?:[⎿●⏺]\s*)?(?:API Error:|Invalid API key\s*·)/i;
 
 /** Session-ledger end from the last idle turn's public error panel: a safeguards panel is a refusal, any other an API error. */
 export function idlePanelEnd(visible: string): { end: 'refusal' | 'api_error'; evidence: string } | null {
@@ -421,24 +423,60 @@ export function idlePanelEnd(visible: string): { end: 'refusal' | 'api_error'; e
   return { end: /safeguards flagged|can't respond to this message/i.test(panel) ? 'refusal' : 'api_error', evidence: panel };
 }
 
+/** The last idle turn's error panel, else the CLI's rejected-credentials line anywhere on screen: after one the
+ *  CLI can sit at a footer the idle check does not know (manual mode), and no turn can run. */
+export function screenPanelEnd(visible: string): { end: 'refusal' | 'api_error'; evidence: string } | null {
+  const credential = visible.split(/\r\n?|\n/).reverse().find(line => CREDENTIAL_REJECTION.test(line))?.trim();
+  return idlePanelEnd(visible) ?? (credential ? { end: 'api_error', evidence: credential } : null);
+}
+
 /** The CLI's end-of-turn line, e.g. "✻ Cooked for 24s · done 12:46 AM" (spaces may collapse in the PTY text). */
-const TURN_DONE_RE = /✻[ \t]*\p{L}[\p{L}'’-]*[ \t]*for[ \t]*(?=\d)(?:\d+h[ \t]*)?(?:\d+m[ \t]*)?(?:\d+s)?[ \t]*·[ \t]*done[^\n]*/gu;
-/** An empty input prompt and its known idle footers, nothing else. */
-const IDLE_PROMPT_RE = /^[\s─]*❯[\s─]*(?:(?:←[ \t]*for[ \t]*agents|\?[ \t]*for[ \t]*shortcuts)[\s─]*)*$/;
+export const TURN_DONE_RE = /✻[ \t]*\p{L}[\p{L}'’-]*[ \t]*for[ \t]*(?=\d)(?:\d+h[ \t]*)?(?:\d+m[ \t]*)?(?:\d+s)?[ \t]*·[ \t]*done[^\n]*/gu;
+/** An empty input prompt and its known idle footers, nothing else. The plan-mode footer is idle only
+ *  without its running "esc to interrupt" segment (run 40851840940, plan-devex-finding-floor). */
+const IDLE_PROMPT_RE = /^[\s─]*❯[\s─]*(?:(?:(?:⏸[ \t]*plan[ \t]*mode[ \t]*on[ \t]*\(shift\+tab[ \t]*to[ \t]*cycle\)[ \t]*·[ \t]*)?←[ \t]*for[ \t]*agents|\?[ \t]*for[ \t]*shortcuts)[\s─]*)*$/;
+
+const INK_CHROME_LINE_RE =
+  /^(?:[❯─\s]+|\?[ \t]*for[ \t]*shortcuts|←[ \t]*for[ \t]*agents|⏸[ \t]*plan[ \t]*mode[ \t]*on[^\n]*|esc[ \t]*to[ \t]*interrupt(?:[ \t]*·[ \t]*←[ \t]*for[ \t]*agents)?|[◐◑●○][ \t]*(?:low|medium|high)[ \t]*·[ \t]*\/effort|⎿[ \t]*Tip:[^\n]*|[✻✶✳✢✽*·][^\n]*(?:…|thinking|thought|tokens)[^\n]*)$/iu;
+
+/** Return the turn-terminating public API Error line, ignoring explicit Retrying lines or earlier errors superseded by a non-chrome assistant turn. */
+function terminalTurnApiError(turn: string): string | undefined {
+  const matches = [...turn.matchAll(new RegExp(`${API_ERROR_PANEL.source}[^\\n]*`, 'gi'))];
+  const last = matches.at(-1);
+  if (!last || last.index === undefined) return undefined;
+  const line = last[0].trim();
+  if (/\bRetrying[ \t]+in[ \t]+\d+[ \t]+seconds?\b/i.test(line)) return undefined;
+  const after = turn.slice(last.index + last[0].length);
+  const trailing = after
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l && !INK_CHROME_LINE_RE.test(l));
+  const recovered = trailing.some(l => {
+    if (/\bRetrying[ \t]+in[ \t]+\d+[ \t]+seconds?\b/i.test(l)) return true;
+    if (/^[●⏺]/.test(l) && !API_ERROR_PANEL.test(l)) return true;
+    const withoutUrls = l.replace(/https?:\/\/\S+/gi, '');
+    return /(?:^|[\s:;.,])(?:[-*•][ \t]*)?[A-D]\)/.test(withoutUrls);
+  });
+  return recovered ? undefined : line;
+}
 
 /**
  * The CLI ended its turn and sits at an empty prompt: the last end-of-turn
  * line is followed only by the prompt and an idle footer. A spinner, menu,
  * background task or any other text after it means the turn is not idle.
- * Returns that line and the last public API Error panel line of the same turn.
+ * Returns that line and the turn-terminating public API Error panel line, if any.
  */
 export function idleTurnEnd(visible: string): { done: string; apiError?: string } | null {
-  const text = visible.replace(/\x1b?\[\?25[lh]/g, '').replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ');
-  const turns = [...text.matchAll(TURN_DONE_RE)];
+  const text = stripAnsi(visible)
+    .replace(/\x1b?\[\?[\d;]*[a-zA-Z]/g, '')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\u00a0/g, ' ');
+  const turns = [...text.matchAll(new RegExp(TURN_DONE_RE.source, TURN_DONE_RE.flags))];
   const done = turns.at(-1);
   if (!done || !IDLE_PROMPT_RE.test(text.slice(done.index + done[0].length))) return null;
   const previous = turns.at(-2);
   const turn = text.slice(previous ? previous.index + previous[0].length : 0, done.index);
-  const apiError = [...turn.matchAll(new RegExp(`${API_ERROR_PANEL.source}[^\\n]*`, 'gi'))].at(-1)?.[0].trim();
+  const apiError = terminalTurnApiError(turn);
   return { done: done[0].trim(), ...(apiError ? { apiError: apiError.slice(0, 300) } : {}) };
 }

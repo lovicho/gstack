@@ -34,9 +34,11 @@
  */
 
 import { existsSync, readFileSync } from "fs";
-import { join } from "path";
+import { isAbsolute, join } from "path";
 import { homedir, tmpdir } from "os";
-import { spawnSync, spawn, execFileSync, type SpawnSyncReturns, type ChildProcess, type SpawnOptions } from "child_process";
+import { spawn, execFileSync, type SpawnSyncReturns, type ChildProcess, type SpawnOptions } from "child_process";
+import { spawnSync } from "./spawn-sync";
+import { resolveWindowsBash, type BashProbe } from "./script-invocation";
 
 interface GbrainConfig {
   database_url?: string;
@@ -79,16 +81,22 @@ export function isTransactionModePooler(url: string): boolean {
 }
 
 /**
- * gbrain's config directory, matching gbrain's own configDir() contract
- * (#2521): `GBRAIN_HOME` is a PARENT directory — gbrain always appends
- * `.gbrain` itself, so GBRAIN_HOME=/tmp/x reads /tmp/x/.gbrain/config.json.
- * Unset → ~/.gbrain. Every gstack-side gbrain-config read MUST resolve
- * through this helper, or gstack classifies engine status from a file
- * gbrain never reads.
+ * gbrain's config directory, by gbrain's own configDir() rule (src/core/config.ts
+ * in garrytan/gbrain, #2521): `GBRAIN_HOME`, trimmed with JavaScript trim(), is a
+ * PARENT directory and `.gbrain` is appended, so GBRAIN_HOME=/tmp/x reads
+ * /tmp/x/.gbrain/config.json. Unset or blank → ~/.gbrain. gbrain refuses a
+ * GBRAIN_HOME that is not absolute or has a `..` segment, so for one of those
+ * this returns null and the caller treats it as no config; falling back to
+ * ~/.gbrain would read a brain gbrain never uses. bin/gstack-gbrain-home.sh is
+ * the shell twin, and test/gbrain-home-parity.test.ts holds both to one table.
+ * Every gstack-side gbrain-config read MUST resolve through this helper, or
+ * gstack classifies engine status from a file gbrain never reads.
  */
-export function gbrainConfigDir(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.GBRAIN_HOME) return join(env.GBRAIN_HOME, ".gbrain");
-  return join(env.HOME || homedir(), ".gbrain");
+export function gbrainConfigDir(env: NodeJS.ProcessEnv = process.env): string | null {
+  const home = env.GBRAIN_HOME?.trim();
+  if (!home) return join(env.HOME || homedir(), ".gbrain");
+  if (!isAbsolute(home) || home.split(/[\\/]/).includes("..")) return null;
+  return join(home, ".gbrain");
 }
 
 /**
@@ -121,7 +129,9 @@ export function buildGbrainEnv(opts: BuildGbrainEnvOptions = {}): NodeJS.Process
   const out: NodeJS.ProcessEnv = { ...baseEnv };
   if (baseEnv.GSTACK_RESPECT_ENV_DATABASE_URL === "1") return out;
 
-  const configPath = join(gbrainConfigDir(baseEnv), "config.json");
+  const configDir = gbrainConfigDir(baseEnv);
+  if (!configDir) return out;
+  const configPath = join(configDir, "config.json");
   if (!existsSync(configPath)) return out;
 
   let cfg: GbrainConfig = {};
@@ -176,13 +186,6 @@ export function isExecTimeout(err: unknown): boolean {
   return e?.killed === true || e?.signal === "SIGTERM" || e?.code === "ETIMEDOUT";
 }
 
-/** Where Git for Windows puts bash, most-specific first. */
-const WINDOWS_BASH_CANDIDATES = [
-  "C:\\Program Files\\Git\\bin\\bash.exe",
-  "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
-  "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
-];
-
 export interface ScriptInvocation {
   cmd: string;
   argv: string[];
@@ -202,38 +205,15 @@ export interface ScriptInvocation {
  * failing on **every** run on Windows. The two cases look identical and are not:
  * a `.cmd` shim needs a shell, a shebang script needs an interpreter.
  *
- * The consequence was quiet rather than loud. `artifacts_sync_mode` defaults to
- * pushing curated artifacts to git, so a Windows user's learnings accumulated in
- * `~/.gstack` and were never committed, while `/sync-gbrain` printed one red
- * line among four green ones.
- *
- * Git for Windows' bash is preferred over a bare `bash` on PATH because
- * WindowsApps ships a `bash.exe` that is the WSL launcher; if it wins PATH
- * order it interprets `C:\...` as a Linux path and the script never sees the
- * repo. `GSTACK_BASH` overrides everything for unusual installs.
- *
- * Returns `null` when no bash can be found, so the caller can say so plainly
- * instead of surfacing a spawn error nobody can act on.
+ * The bash comes from lib/script-invocation.ts, the one Windows resolver
+ * (GSTACK_GIT_BASH, then Git next to `git --exec-path`, the install paths, an
+ * MSYS PATH bash; WSL's launcher never). Returns `null` when no bash can be
+ * found; `noBashMessage()` there is the text to show.
  */
-export function bashScriptInvocation(
-  scriptPath: string,
-  args: string[],
-  opts: { platform?: string; exists?: (p: string) => boolean; env?: NodeJS.ProcessEnv } = {},
-): ScriptInvocation | null {
-  const platform = opts.platform ?? process.platform;
-  if (platform !== "win32") return { cmd: scriptPath, argv: args, shell: false };
-
-  const exists = opts.exists ?? existsSync;
-  const env = opts.env ?? process.env;
-
-  const override = env.GSTACK_BASH?.trim();
-  const candidates = [...(override ? [override] : []), ...WINDOWS_BASH_CANDIDATES];
-  const bash = candidates.find((p) => exists(p));
-  if (!bash) return null;
-
-  // Forward slashes: bash treats backslashes as escapes, so a Windows path
-  // passed verbatim loses its separators.
-  return { cmd: bash, argv: [scriptPath.replace(/\\/g, "/"), ...args], shell: false };
+export function bashScriptInvocation(scriptPath: string, args: string[], opts: BashProbe = {}): ScriptInvocation | null {
+  if ((opts.platform ?? process.platform) !== "win32") return { cmd: scriptPath, argv: args, shell: false };
+  const res = resolveWindowsBash(opts);
+  return res.ok ? { cmd: res.bash, argv: [scriptPath.replace(/\\/g, "/"), ...args], shell: false } : null;
 }
 
 /**
@@ -273,7 +253,7 @@ export function gbrainInvocation(args: string[]): { cmd: string; argv: string[];
 export function gbrainChildCwd(cwd?: string, env: NodeJS.ProcessEnv = process.env): string {
   if (cwd) return cwd;
   const dir = gbrainConfigDir(env);
-  return existsSync(dir) ? dir : tmpdir();
+  return dir && existsSync(dir) ? dir : tmpdir();
 }
 
 export interface SpawnGbrainOptions {

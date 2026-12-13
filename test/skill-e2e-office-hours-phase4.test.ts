@@ -22,6 +22,7 @@
 import { expect, beforeAll, afterAll } from 'bun:test';
 import { CAPTURE_MS, CAPTURE_LONG_MS } from './helpers/eval-budgets';
 import { runSkillTest } from './helpers/session-runner';
+import { resolveEvalModel } from '../lib/eval-model';
 import type { EvalTestEntry } from './helpers/eval-store';
 import {
   ROOT, runId,
@@ -105,19 +106,19 @@ that ships V1 client-side and promotes to gbrain in V1.5.
   // risks turn-limit timeouts. The format spec teaches the agent the
   // Recommendation/because/options shape; Phase 4 is what we're testing.
   fs.mkdirSync(path.join(dir, 'office-hours'), { recursive: true });
-  const fullSkill = fs.readFileSync(path.join(ROOT, 'office-hours', 'SKILL.md'), 'utf-8');
-  const fmtStart = fullSkill.indexOf('## AskUserQuestion Format');
-  const fmtEnd = fullSkill.indexOf('\n## ', fmtStart + 1);
-  const phase4Start = fullSkill.indexOf('## Phase 4: Alternatives Generation');
-  const phase4End = fullSkill.indexOf('\n## Phase 4.5', phase4Start);
-  if (fmtStart < 0 || phase4Start < 0 || phase4End < 0) {
-    throw new Error('skill-e2e-office-hours-phase4: failed to slice SKILL.md — section markers not found.');
+  const preambleRef = fs.readFileSync(path.join(ROOT, 'references', 'preamble-full.md'), 'utf-8');
+  const fmtStart = preambleRef.indexOf('## AskUserQuestion Format');
+  const fmtEnd = preambleRef.indexOf('\n## ', fmtStart + 1);
+  const altSection = fs.readFileSync(path.join(ROOT, 'office-hours', 'sections', 'alternatives.md'), 'utf-8');
+  const phase4Start = altSection.indexOf('## Phase 4: Alternatives Generation');
+  if (fmtStart < 0 || phase4Start < 0) {
+    throw new Error('skill-e2e-office-hours-phase4: failed to slice AskUserQuestion Format or Phase 4 section — markers not found.');
   }
   const slice = [
     '# office-hours (Phase 4 slice for E2E test)\n',
-    fullSkill.slice(fmtStart, fmtEnd > fmtStart ? fmtEnd : fmtStart + 4000),
+    preambleRef.slice(fmtStart, fmtEnd > fmtStart ? fmtEnd : fmtStart + 4000),
     '\n',
-    fullSkill.slice(phase4Start, phase4End),
+    altSection.slice(phase4Start),
   ].join('\n');
   fs.writeFileSync(path.join(dir, 'office-hours', 'SKILL.md'), slice);
 
@@ -166,7 +167,7 @@ After writing the file with that ONE Phase 4 question, stop. Do not continue to 
       timeout: CAPTURE_MS,
       testName: 'office-hours-phase4-fork',
       runId,
-      model: 'claude-opus-4-7',
+      model: resolveEvalModel('capture'),
     });
 
     logCost('/office-hours Phase 4 fork', result);

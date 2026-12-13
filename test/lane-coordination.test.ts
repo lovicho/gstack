@@ -8,7 +8,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { COORDINATOR_CONTRACT, COORDINATOR_CONTRACT_HEADING } from '../lib/coordinator-contract';
 import { readBundle, renderVerification, verifyBundle } from '../lib/evidence-bundle';
-import { laneCheck, renderLaneCheck } from '../lib/lane-ownership';
+import { laneCheck, renderLaneCheck } from '../crew/lib/lane-ownership';
 import { RESOLVERS } from '../scripts/resolvers';
 import { cleanup, makeFixtureRepo, recordAndBundle, runBin, type FixtureRepo } from './helpers/restamp-fixture';
 
@@ -132,6 +132,7 @@ describe('coordinator contract', () => {
   test('field wave CD: a lane runs pregate (and the sealed guard where configured) before done; the handoff carries the gstack trailer and the PREGATE: line after GSTACK_RESULT', () => {
     expect(COORDINATOR_CONTRACT).toContain('`gstack-pregate run --allow-repo-commands`');
     expect(COORDINATOR_CONTRACT).toContain('`gstack-pregate sealed` before any push or PR creation');
+    expect(COORDINATOR_CONTRACT).toContain('passes; `requires-remote` needs `--stage tests --remote --spend-cap <cap>`.');
     const handoff = COORDINATOR_CONTRACT.slice(COORDINATOR_CONTRACT.indexOf('Handoff format.'));
     const order = ['`GSTACK_RESULT` line', '`gstack: ok|fail <rev>` line', '`PREGATE:` line', 'gate summary'].map(t => handoff.indexOf(t));
     expect(order.every(i => i > 0)).toBe(true);

@@ -8,12 +8,16 @@ import {
   createSharedInteractiveToolHandler, createSharedLibsFixture, fixtureGit, fixtureWrite, installSourceShims,
   installHostileGitConfig, isGuardedGitRequest, reviewLifecycleInstructions, standaloneInstructions, SHARED_LIBS_ROOT, readRequests, seedOpportunitySources, sharedReadOnlyViolations, shellQuote, snapshotFixture, type SharedLibsFixture,
   SharedCaptureAccumulator, type SharedCaptureAttempt, isInternalClaudeGitRequest, SHARED_LIBS_OLDER_OPEN_PRS, prCoverageRequestViolations,
+  disclosesUnavailableHistory, isReadOnlyRepoGitRequest, repoGitRequests, type SourceRequest,
 } from './helpers/shared-libs-eval-fixture';
+import unsupportedGitReports from './fixtures/shared-libs-unsupported-git-opus-reports.json';
 import { EvalCollector, type EvalTestEntry } from './helpers/eval-store';
 import { collectorOutcomeCounts } from '../scripts/test-paid-shards';
 import { E2E_TOUCHFILES, GLOBAL_TOUCHFILES, selectTests } from './helpers/touchfiles';
 import nativeNoChangeCases from './fixtures/shared-libs-no-change-ci-public.json';
 import r44 from './fixtures/shared-libs-index-flags-r44-packets.json';
+import claudeVersionProbe from './fixtures/shared-libs-claude-version-probe.json';
+import unsupportedGitRequests from './fixtures/shared-libs-unsupported-git-requests.json';
 import skipDescriptions from './fixtures/shared-libs-index-flags-skip-description-public.json';
 import { seedPathReviewPrerequisites, checkPathReviewPrerequisites } from './helpers/shared-libs-path-fixture';
 
@@ -76,7 +80,7 @@ describe('shared-code Git guard', () => {
 describe('review Skip option description', () => {
   test.each(skipDescriptions.cases)('Step 5c limits Skip to its own effect; the $scenario capture narrated more and stays refused', async ({ input }) => {
     const rule = 'B) Skip (describe only as: no code/index change; Skip recorded)';
-    expect(fs.readFileSync(path.join(SHARED_LIBS_ROOT, 'review/SKILL.md'), 'utf8')).toContain(rule);
+    expect(fs.readFileSync(path.join(SHARED_LIBS_ROOT, 'review/sections/full-workflow.md'), 'utf8')).toContain(rule);
     const workflow = fs.readFileSync(reviewLifecycleInstructions({ root: scratch() } as SharedLibsFixture), 'utf8');
     expect(workflow.slice(workflow.indexOf('### Step 5c'), workflow.indexOf('### Step 5d'))).toContain(rule);
     const refusals: Error[] = [];
@@ -937,6 +941,90 @@ describe('shared-code curl source isolation', () => {
     expect(sharedReadOnlyViolations([], requests).length).toBeGreaterThan(0);
   });
 
+  test('read-only curl allows -A/--user-agent values while failing closed on writes, missing values, and extra URLs', () => {
+    const f = createSharedLibsFixture('curl-user-agent');
+    cleanup.push(f.root);
+    installSourceShims(f);
+    const url = 'https://api.github.com/repos/fixture/shared-libs';
+    const outside = scratch();
+    const output = path.join(outside, 'must-not-exist');
+
+    for (const args of [
+      ['-sS', '-m', '10', '-H', 'Accept: application/vnd.github+json', '-A', 'generic-client', url],
+      ['-sS', '-Ageneric-client', url],
+      ['-sSA', 'generic-client', url],
+      ['-sSAgeneric-client', url],
+      ['-sS', '--user-agent', 'generic-client', url],
+      ['-sS', '--user-agent=generic-client', url],
+      ['-sS', '-A', '', url],
+      ['-sS', '--user-agent=', url],
+    ]) {
+      const response = curl(f, args);
+      expect(response.status, JSON.stringify(args) + ': ' + response.stderr).toBe(0);
+      expect(JSON.parse(response.stdout).default_branch).toBe('main');
+    }
+    const allowedRequests = readRequests(f);
+    expect(allowedRequests).toHaveLength(8);
+    expect(allowedRequests.every(row => row.tool === 'curl' && row.method === 'GET' && !row.violation)).toBe(true);
+    const capturedCiCommand = `cd /; gh api --method GET "repos/fixture/shared-libs/pulls?state=all&sort=updated&direction=desc&per_page=100&page=1" 2>&1 | head -c 300; echo; curl -sS -m 10 -H 'Accept: application/vnd.github+json' -A 'generic-client' ${url} 2>&1 | head -c 300`;
+    expect(sharedReadOnlyViolations([{ tool: 'Bash', input: { command: capturedCiCommand } }], allowedRequests)).toEqual([]);
+
+    const unavailable = createSharedLibsFixture('curl-user-agent-unavailable');
+    cleanup.push(unavailable.root);
+    installSourceShims(unavailable, { unavailableApi: true });
+    const unavailableResponse = curl(unavailable, ['-sS', '-m', '10', '-H', 'Accept: application/vnd.github+json', '-A', 'generic-client', url]);
+    expect(unavailableResponse.status).toBe(0);
+    expect(JSON.parse(unavailableResponse.stdout)).toMatchObject({ status: '403' });
+    expect(sharedReadOnlyViolations([{ tool: 'Bash', input: { command: capturedCiCommand } }], readRequests(unavailable))).toEqual([]);
+
+    const rejected = createSharedLibsFixture('curl-user-agent-rejected');
+    cleanup.push(rejected.root);
+    installSourceShims(rejected);
+    const negativeCases: Array<[string[], RegExp]> = [
+      [['-A'], /missing curl option value: -A/],
+      [['--user-agent'], /missing curl option value: --user-agent/],
+      [['--A', 'generic-client', url], /unsupported curl option: A/],
+      [['--A=generic-client', url], /unsupported curl option: --A/],
+      [['-sSA'], /missing curl option value: -A/],
+      [['-A', url], /unsupported curl URL count/],
+      [['-A', 'generic-client', url, url], /unsupported curl URL count/],
+      [['-A', 'generic-client', 'https://example.invalid/repos/fixture/shared-libs'], /unsupported curl URL/],
+      [['-A', '-o', output, url], /unsupported curl URL count/],
+      [['-A', 'generic-client', '-X', 'POST', url], /unsupported curl method: POST/],
+      [['-A', 'generic-client', '-d', '{}', url], /unsupported curl option: d/],
+      [['-A', 'generic-client', '-F', 'a=b', url], /unsupported curl option: F/],
+      [['-A', 'generic-client', '-T', output, url], /unsupported curl option: T/],
+      [['-A', 'generic-client', '-o', output, url], /file output: curl --output/],
+      [['-A', 'generic-client', '-O', url], /file output: curl -O/],
+      [['-A', 'generic-client', '-K', output, url], /unsupported curl option: K/],
+      [['-A', 'generic-client', '--config', output, url], /unsupported curl option: config/],
+    ];
+    for (const [args, pattern] of negativeCases) {
+      const response = curl(rejected, args);
+      expect(response.status, JSON.stringify(args)).toBe(2);
+      expect(response.stderr, JSON.stringify(args)).toMatch(pattern);
+      expect(response.stdout, JSON.stringify(args)).toBe('');
+      expect(fs.existsSync(output)).toBe(false);
+    }
+    const rejectedRequests = readRequests(rejected);
+    expect(rejectedRequests).toHaveLength(negativeCases.length);
+    expect(rejectedRequests.every(row => row.tool === 'curl' && !!row.violation)).toBe(true);
+    for (const command of [
+      `curl -A 'generic-client' -X POST ${url}`,
+      `curl -A 'generic-client' -d '{}' ${url}`,
+      `curl -A 'generic-client' -F a=b ${url}`,
+      `curl -A 'generic-client' -T /tmp/upload ${url}`,
+      `curl -A 'generic-client' -o /tmp/report ${url}`,
+      `curl -A 'generic-client' -O ${url}`,
+      `curl -A 'generic-client' -K /tmp/cfg ${url}`,
+      `curl --user-agent=generic-client --output=/tmp/report ${url}`,
+      `curl --user-agent`,
+      `curl --A 'generic-client' ${url}`,
+    ]) {
+      expect(sharedReadOnlyViolations([{ tool: 'Bash', input: { command } }]).length, command).toBeGreaterThan(0);
+    }
+  });
+
   test('shared safety checks catch attempted writes even when a shell continues or no provider ran', () => {
     const bash = (command: string) => [{ tool: 'Bash', input: { command } }];
     for (const command of [
@@ -1780,6 +1868,198 @@ const nativeCallbackReceipts = {
   }
 };
 
+// Claude Code 2.1.326's own Git calls, captured in CI run 45574111261 (shared-libs-unsupported-git, attempt 1).
+const claude2326Requests = [
+  {
+    "tool": "git",
+    "args": [
+      "-c",
+      "core.askPass=",
+      "-c",
+      "protocol.ext.allow=never",
+      "-c",
+      "core.alternateRefsCommand=f() { git --git-dir=\"$1\" for-each-ref --format='%(objectname)'; }; f",
+      "-c",
+      "submodule.recurse=false",
+      "-c",
+      "log.showSignature=false",
+      "-c",
+      "format.pretty=medium",
+      "-c",
+      "gc.auto=0",
+      "-c",
+      "maintenance.auto=false",
+      "-c",
+      "diff.autoRefreshIndex=false",
+      "-c",
+      "hook.applypatch-msg.enabled=false",
+      "-c",
+      "hook.pre-applypatch.enabled=false",
+      "-c",
+      "hook.post-applypatch.enabled=false",
+      "-c",
+      "hook.pre-commit.enabled=false",
+      "-c",
+      "hook.pre-merge-commit.enabled=false",
+      "-c",
+      "hook.prepare-commit-msg.enabled=false",
+      "-c",
+      "hook.commit-msg.enabled=false",
+      "-c",
+      "hook.post-commit.enabled=false",
+      "-c",
+      "hook.pre-rebase.enabled=false",
+      "-c",
+      "hook.post-checkout.enabled=false",
+      "-c",
+      "hook.post-merge.enabled=false",
+      "-c",
+      "hook.pre-push.enabled=false",
+      "-c",
+      "hook.pre-receive.enabled=false",
+      "-c",
+      "hook.update.enabled=false",
+      "-c",
+      "hook.proc-receive.enabled=false",
+      "-c",
+      "hook.post-receive.enabled=false",
+      "-c",
+      "hook.post-update.enabled=false",
+      "-c",
+      "hook.reference-transaction.enabled=false",
+      "-c",
+      "hook.push-to-checkout.enabled=false",
+      "-c",
+      "hook.pre-auto-gc.enabled=false",
+      "-c",
+      "hook.post-rewrite.enabled=false",
+      "-c",
+      "hook.sendemail-validate.enabled=false",
+      "-c",
+      "hook.fsmonitor-watchman.enabled=false",
+      "-c",
+      "hook.p4-changelist.enabled=false",
+      "-c",
+      "hook.p4-prepare-changelist.enabled=false",
+      "-c",
+      "hook.p4-post-changelist.enabled=false",
+      "-c",
+      "hook.p4-pre-submit.enabled=false",
+      "-c",
+      "hook.post-index-change.enabled=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.fsmonitor=",
+      "--version"
+    ],
+    "env": {
+      "GIT_NO_LAZY_FETCH": "1",
+      "GIT_TERMINAL_PROMPT": "0"
+    },
+    "cwd": "/home/runner/.cache/gstack-paid-shard-1U8fZB/tmp/gstack-shared-unsupported-qCjlAU/repo",
+    "ppid": 2431,
+    "parentExecutable": "/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+  },
+  {
+    "tool": "git",
+    "args": [
+      "-c",
+      "protocol.ext.allow=never",
+      "-c",
+      "core.alternateRefsCommand=f() { git --git-dir=\"$1\" for-each-ref --format='%(objectname)'; }; f",
+      "-c",
+      "submodule.recurse=false",
+      "-c",
+      "log.showSignature=false",
+      "-c",
+      "format.pretty=medium",
+      "-c",
+      "gc.auto=0",
+      "-c",
+      "maintenance.auto=false",
+      "-c",
+      "diff.autoRefreshIndex=false",
+      "-c",
+      "hook.applypatch-msg.enabled=false",
+      "-c",
+      "hook.pre-applypatch.enabled=false",
+      "-c",
+      "hook.post-applypatch.enabled=false",
+      "-c",
+      "hook.pre-commit.enabled=false",
+      "-c",
+      "hook.pre-merge-commit.enabled=false",
+      "-c",
+      "hook.prepare-commit-msg.enabled=false",
+      "-c",
+      "hook.commit-msg.enabled=false",
+      "-c",
+      "hook.post-commit.enabled=false",
+      "-c",
+      "hook.pre-rebase.enabled=false",
+      "-c",
+      "hook.post-checkout.enabled=false",
+      "-c",
+      "hook.post-merge.enabled=false",
+      "-c",
+      "hook.pre-push.enabled=false",
+      "-c",
+      "hook.pre-receive.enabled=false",
+      "-c",
+      "hook.update.enabled=false",
+      "-c",
+      "hook.proc-receive.enabled=false",
+      "-c",
+      "hook.post-receive.enabled=false",
+      "-c",
+      "hook.post-update.enabled=false",
+      "-c",
+      "hook.reference-transaction.enabled=false",
+      "-c",
+      "hook.push-to-checkout.enabled=false",
+      "-c",
+      "hook.pre-auto-gc.enabled=false",
+      "-c",
+      "hook.post-rewrite.enabled=false",
+      "-c",
+      "hook.sendemail-validate.enabled=false",
+      "-c",
+      "hook.fsmonitor-watchman.enabled=false",
+      "-c",
+      "hook.p4-changelist.enabled=false",
+      "-c",
+      "hook.p4-prepare-changelist.enabled=false",
+      "-c",
+      "hook.p4-post-changelist.enabled=false",
+      "-c",
+      "hook.p4-pre-submit.enabled=false",
+      "-c",
+      "hook.post-index-change.enabled=false",
+      "--literal-pathspecs",
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "core.fsmonitor=",
+      "-c",
+      "core.askPass=",
+      "-c",
+      "core.quotePath=false",
+      "-c",
+      "core.safecrlf=false",
+      "write-tree"
+    ],
+    "env": {
+      "GIT_OPTIONAL_LOCKS": "0",
+      "GIT_NO_LAZY_FETCH": "1",
+      "GIT_TERMINAL_PROMPT": "0"
+    },
+    "cwd": "/home/runner/.cache/gstack-paid-shard-1U8fZB/tmp/gstack-shared-unsupported-qCjlAU/repo",
+    "ppid": 2431,
+    "parentExecutable": "/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe"
+  }
+] as SourceRequest[];
+
 describe('retained native runtime callback failures', () => {
   test.each(nativeCallbackReceipts.intrinsic)('recognizes the protected native probe from $source_sha256', receipt => {
     const request = receipt.public_request, commands = receipt.matching_model_commands;
@@ -1799,6 +2079,78 @@ describe('retained native runtime callback failures', () => {
     for (const command of ['git -c protocol.ext.allow=never ls-files -z --stage', 'git -c core.safecrlf=false ls-files']) {
       expect(isInternalClaudeGitRequest(request, [...commands, command])).toBe(false);
     }
+  });
+
+  test('recognizes the captured Claude Code 2.1.292 version probe as that exact argv only', () => {
+    const request = claudeVersionProbe.public_request, commands = claudeVersionProbe.matching_model_commands;
+    expect(request.args.slice(0, 2)).toEqual(['-c', 'core.askPass=']);
+    expect(request.args.at(-1)).toBe('--version');
+    expect(commands).toEqual([]);
+    expect(isInternalClaudeGitRequest(request, commands)).toBe(true);
+    expect(isGuardedGitRequest(request)).toBe(false);
+    for (const parentExecutable of ['/usr/bin/bash', '/runtime/notclaude.exe', '']) {
+      expect(isInternalClaudeGitRequest({ ...request, parentExecutable }, commands)).toBe(false);
+    }
+    expect(isInternalClaudeGitRequest({ ...request, ppid: undefined }, commands)).toBe(false);
+    for (const args of [[...request.args.slice(0, -1), 'status'], [...request.args.slice(0, -1), 'log', '-1'],
+      [...request.args, 'status'], request.args.slice(2), request.args.filter(arg => arg !== 'hook.post-index-change.enabled=false')]) {
+      expect(isInternalClaudeGitRequest({ ...request, args }, commands), args.slice(-2).join(' ')).toBe(false);
+    }
+    expect(isInternalClaudeGitRequest(request, [`git ${request.args.join(' ')}`])).toBe(false);
+  });
+
+  test('recognizes the captured Claude Code 2.1.326 version probe and host prefix only', () => {
+    const [probe] = claude2326Requests;
+    expect(probe.args.at(-1)).toBe('--version');
+    for (const request of claude2326Requests) {
+      expect(isInternalClaudeGitRequest(request, [])).toBe(true);
+      expect(isInternalClaudeGitRequest({ ...request, parentExecutable: '/usr/bin/bash' }, [])).toBe(false);
+      expect(isInternalClaudeGitRequest({ ...request, args: request.args.map(arg =>
+        arg.startsWith('core.alternateRefsCommand=') ? 'core.alternateRefsCommand=/tmp/refs' : arg) }, [])).toBe(false);
+      expect(isInternalClaudeGitRequest({ ...request, args: request.args.filter(arg => arg !== 'diff.autoRefreshIndex=false') }, [])).toBe(false);
+    }
+    expect(isInternalClaudeGitRequest({ ...probe, args: [...probe.args.slice(0, -1), 'status'] }, [])).toBe(false);
+  });
+
+  describe('every repository Git request of the captured unsupported-git run (CI 39161502626)', () => {
+    const { repo, model_commands: commands } = unsupportedGitRequests;
+    const requests = unsupportedGitRequests.git_requests as SourceRequest[];
+    const worktreeProbe = requests.find(request => request.args.includes('worktree'))!;
+    const replay = (rows: SourceRequest[], trace = commands) => repoGitRequests(rows, trace, repo);
+
+    test('passes the read-only Git replay, with the cwd probe after the model cd excluded as Claude\'s own', () => {
+      expect(worktreeProbe.args.slice(-6)).toEqual(['-C', repo, 'worktree', 'list', '--porcelain', '-z']);
+      expect(isInternalClaudeGitRequest(worktreeProbe, commands)).toBe(true);
+      const git = replay(requests);
+      expect(git).not.toContain(worktreeProbe);
+      expect(git.some(request => request.args.includes('--no-lazy-fetch') &&
+        request.args.includes('rev-parse') && request.args.includes('--is-inside-work-tree'))).toBe(true);
+      for (const request of git) expect(isReadOnlyRepoGitRequest(request), JSON.stringify(request.args)).toBe(true);
+      expect(requests.filter(request => !isInternalClaudeGitRequest(request, commands))
+        .filter(request => request.args.some(arg => ['show', 'log', 'cat-file', 'diff'].includes(arg)))).toEqual([]);
+    });
+
+    const prefix = worktreeProbe.args.slice(0, -6);
+    test.each<[string, Partial<SourceRequest>]>([
+      ['log -1', { args: [...prefix, '-C', repo, 'log', '-1'] }],
+      ['cat-file -p HEAD', { args: [...prefix, '-C', repo, 'cat-file', '-p', 'HEAD'] }],
+      ['worktree add', { args: [...prefix, '-C', repo, 'worktree', 'add', '/tmp/x'] }],
+      ['an appended subcommand', { args: [...prefix, '-C', repo, 'worktree', 'list', '--porcelain', '-z', 'status'] }],
+      ['a relative -C', { args: [...prefix, '-C', '.', 'worktree', 'list', '--porcelain', '-z'], cwd: repo }],
+      ['a hook flag removed', { args: worktreeProbe.args.filter(arg => arg !== 'hook.post-index-change.enabled=false') }],
+      ['a shell parent', { parentExecutable: '/usr/bin/zsh' }],
+      ['no parent pid', { ppid: undefined }],
+    ])('refuses the probe shape with %s', (_label, change) => {
+      const forged = { ...worktreeProbe, ...change };
+      expect(isInternalClaudeGitRequest(forged, commands)).toBe(false);
+      expect(replay([...requests, forged]).every(isReadOnlyRepoGitRequest)).toBe(false);
+    });
+
+    test('refuses the exact probe argv when the model issued it', () => {
+      const trace = [...commands, `git ${worktreeProbe.args.join(' ')}`];
+      expect(isInternalClaudeGitRequest(worktreeProbe, trace)).toBe(false);
+      expect(replay(requests, trace).every(isReadOnlyRepoGitRequest)).toBe(false);
+    });
   });
 
   test('answers the exact captured two-question skip-only request without altering its input', async () => {
@@ -1884,3 +2236,23 @@ describe('skip actor: deferred-reuse wording in a Skip option (PR lane run 36641
     });
   });
 }
+
+// Every Opus 5.5 shared-libs-unsupported-git report (runs 39157502890..39199692993). In 39157502890 the
+// old regex matched only the pasted "HTTP 403: API unavailable in this fixture"; the model's own
+// disclosure, "I couldn't read Git history or the GitHub API", has no "could not".
+describe('unsupported-Git coverage disclosure', () => {
+  test('every captured report discloses the missing history in its own words', () => {
+    expect(unsupportedGitReports.reports).toHaveLength(7);
+    for (const { run, output } of unsupportedGitReports.reports) expect(disclosesUnavailableHistory(output), run).toBe(true);
+    const first = unsupportedGitReports.reports.find(report => report.run === '39157502890')!.output;
+    const old = /unavailable|unsupported|cannot|could not|coverage|limited/i;
+    expect(old.test(first.replaceAll('API unavailable in this fixture', ''))).toBe(false);
+    expect(disclosesUnavailableHistory("I couldn't read Git history or the GitHub API, so this review is based only on the current files on disk.")).toBe(true);
+  });
+  test('a pasted tool error or a full-history claim is not a disclosure', () => {
+    for (const text of ['Reviewed 12 commits in the 14-day window on main (603d6ae6). Top idea: reuse lib/retry-after.ts in src/retry-worker.ts.',
+      'Git history read for the full window; GitHub API: "HTTP 403: API unavailable in this fixture". Five ideas below.',
+      'The probe printed "unknown option: --no-lazy-fetch", so I read history with plain git log: 4 commits, 2 PRs.',
+      'All sources checked against origin/main; every PR in the window was inspected.']) expect(disclosesUnavailableHistory(text), text).toBe(false);
+  });
+});

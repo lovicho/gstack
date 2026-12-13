@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { readWorkflowJudgeInput } from './helpers/workflow-judge-input';
-import { expectMentions } from './helpers/prompt-structure';
+import { expectAbsent, expectMentions } from './helpers/prompt-structure';
 
 const root = resolve(import.meta.dir, '..');
 const compact = (text: string) => text.replace(/\s+/g, ' ').trim();
@@ -36,15 +36,14 @@ const ordered = (text: string, anchors: string[]) => {
 };
 
 for (const source of sources) describe(`CEO clarity routing — ${source.label}`, () => {
-  const main = compact(source.main);
   const section = compact(source.section);
-  const decisions = main.split('### 0D.')[1]!.split('### 0E.')[0]!;
-  const mode = main.split('### 0E.')[1]!.split('### 0F.')[0]!;
+  const decisions = section.split('### 0D.')[1]!.split('### 0E.')[0]!;
+  const mode = section.split('### 0E.')[1]!.split('### 0F.')[0]!;
 
   test('decision statuses keep pending work unapproved and settle only on exact authority', () => {
-    ordered(main, ['**Required choice:**', '**Pending:**', '**Settled:**']);
-    expect(main).toMatch(/\*\*Pending:\*\* unapproved/i);
-    expect(main).toMatch(/\*\*Settled:\*\*[^*]*a recommendation does not/i);
+    ordered(section, ['**Required choice:**', '**Pending:**', '**Settled:**']);
+    expect(section).toMatch(/\*\*Pending:\*\* unapproved/i);
+    expect(section).toMatch(/\*\*Settled:\*\*[^*]*a recommendation does not/i);
   });
 
   test('admin menus return locally while plan decisions run the full approval cycle', () => {
@@ -64,8 +63,8 @@ for (const source of sources) describe(`CEO clarity routing — ${source.label}`
   });
 
   test('scope limits and mode recommendations keep their numeric thresholds and route order', () => {
-    expect(main).toMatch(/excluding unchanged reuse/i);
-    expect(main).toMatch(/neither count approves changes/i);
+    expect(section).toMatch(/excluding unchanged reuse/i);
+    expect(section).toMatch(/neither count approves changes/i);
     ordered(mode, ['For >15 planned changed files', 'If categories overlap or are unclear', 'Otherwise: a new product/system']);
     expect(mode).toMatch(/>15 planned changed files, recommend SCOPE REDUCTION/);
   });
@@ -91,5 +90,16 @@ for (const source of sources) describe(`CEO clarity routing — ${source.label}`
     const opening = section.split('### Section 1: Architecture Review')[1]!.split('Evaluate and diagram:')[0]!;
     expect(opening).toContain('**Current scope**');
     expectMentions(opening, [['do not', 'another', 'handoff']], 'opening');
+  });
+});
+
+describe('CEO completeness posture', () => {
+  // Value: protects=CEO Philosophy bullet bounds extra code by the accepted scope, so SCOPE/SELECTIVE EXPANSION still build accepted items;
+  // fails_when=the bullet says "no code beyond the requirement" again, contradicting EXPANSION; why_new=the rule group lacked 'accepted scope';
+  // seam=none; no_claim=model behavior in a real CEO review (keyword check on the template only)
+  test('the Philosophy bullet measures completeness in coverage, not code', () => {
+    const philosophy = readFileSync(resolve(root, 'plan-ceo-review/SKILL.md.tmpl'), 'utf8').split('## Philosophy')[1]!.split('## Prime Directives')[0]!;
+    expectMentions(philosophy, [['whole requirement', '90% shortcut', 'no code beyond', 'accepted scope', 'equal coverage', 'smaller diff']], 'philosophy');
+    expectAbsent(philosophy, ['COMPLETENESS IS CHEAP', '~150 LOC'], 'philosophy');
   });
 });

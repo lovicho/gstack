@@ -15,6 +15,8 @@
 import type { FindingRow, Severity, Voice } from './headless-artifacts';
 
 export const SEVERITIES: readonly Severity[] = ['Critical', 'High', 'Medium', 'Low', 'Informational'];
+/** The RESULT FORMAT block's opening words (lib/autoplan-prompts.ts); a prompt that carries them asks for this contract. */
+export const RESULT_FORMAT_HEADER = 'RESULT FORMAT (required by gstack-autoplan; the parent binds your file by this contract):';
 const SEVERITY_ALIASES: Record<string, Severity> = {
   critical: 'Critical', p0: 'Critical', blocker: 'Critical',
   high: 'High', p1: 'High', major: 'High',
@@ -26,10 +28,18 @@ const SEVERITY_ALIASES: Record<string, Severity> = {
 export interface CanonicalFinding {
   severity: Severity; title: string; file?: string; line?: number; fix?: string; local_id?: string;
   user_challenge?: boolean; urgent?: boolean; suggested_owner?: string; plan_items?: string[]; dimension?: string;
-  /** What a user challenge changes; only these three make it a gate question (plan B2a). */
+  /** What a user challenge changes: scope, cost or direction (plan B2a), or packaging/ordering (settled without a plan edit). */
   changes?: Changes;
+  /** A challenge to the owner's own words: the 1-based bullet of the plan's `### Owner's words` it would change. */
+  owner_quote?: number;
+  /** A cut or a "does it" line that does less than the plan's `### Owner's words` bullet n asked: the gate asks the owner to build it (lib/autoplan-gate-items.ts). */
+  narrows_quote?: number;
+  /** A confirm round's row naming the earlier challenge id the revised plan now fixes. */
+  resolves?: string;
 }
-export const CHANGES = ['scope', 'cost', 'direction'] as const;
+export const CHANGES = ['scope', 'cost', 'direction', 'packaging', 'ordering'] as const;
+/** Accepted changes of these kinds need no Implementation-plan edit: `revise --settle` records them. */
+export const SETTLEABLE_CHANGES: readonly string[] = ['packaging', 'ordering'];
 export type Changes = typeof CHANGES[number];
 export interface ParsedReviewResult {
   receipt: { ok: boolean; phase?: string; sha256?: string; line?: string };
@@ -43,8 +53,8 @@ export function severityOf(value: unknown): Severity | undefined {
   return SEVERITY_ALIASES[value.trim().toLowerCase()];
 }
 
-/** Parse a reviewer's result: the INPUT receipt for this phase and snapshot, then the canonical findings fence(s). */
-export function parseReviewResult(text: string, expected: { phase: string; sha256: string }): ParsedReviewResult {
+/** Parse a reviewer's result: the INPUT receipt for this phase and snapshot (any, without expected), then the canonical findings fence(s). */
+export function parseReviewResult(text: string, expected?: { phase: string; sha256: string }): ParsedReviewResult {
   const errors: string[] = [];
   const receipt = parseReceipt(text, expected);
   if (!receipt.ok) errors.push(receipt.error!);
@@ -53,12 +63,13 @@ export function parseReviewResult(text: string, expected: { phase: string; sha25
   return { receipt, findings, fenceFound, errors };
 }
 
-/** The full-read receipt: `INPUT: <phase> <sha256>` in the first five non-empty lines, matching this phase and snapshot. */
-export function parseReceipt(text: string, expected: { phase: string; sha256: string }): ParsedReviewResult['receipt'] & { present: boolean; error?: string } {
+/** The full-read receipt: `INPUT: <phase> <sha256>` in the first five non-empty lines, matching this phase and snapshot when expected is given. */
+export function parseReceipt(text: string, expected?: { phase: string; sha256: string }): ParsedReviewResult['receipt'] & { present: boolean; error?: string } {
   const head = text.split('\n').map(l => l.trim()).filter(Boolean).slice(0, 5);
   const receiptLine = head.find(l => /^INPUT:\s*\S+\s+[0-9a-f]{64}\b/i.test(l));
   const m = receiptLine ? /^INPUT:\s*(\S+)\s+([0-9a-f]{64})/i.exec(receiptLine) : null;
   if (!m) return { ok: false, present: false, error: 'no INPUT: <phase> <sha256> line in the first five lines' };
+  if (!expected) return { ok: true, present: true, phase: m[1]!.toLowerCase(), sha256: m[2]!.toLowerCase(), line: receiptLine };
   const ok = m[1]!.toLowerCase() === expected.phase && m[2]!.toLowerCase() === expected.sha256.toLowerCase();
   return { ok, present: true, phase: m[1]!.toLowerCase(), sha256: m[2]!.toLowerCase(), line: receiptLine,
     ...(ok ? {} : { error: `receipt names ${m[1]} ${m[2]!.slice(0, 12)}…, expected ${expected.phase} ${expected.sha256.slice(0, 12)}…` }) };
@@ -67,9 +78,9 @@ export function parseReceipt(text: string, expected: { phase: string; sha256: st
 function parseFences(text: string, errors: string[]): { findings: CanonicalFinding[]; fenceFound: boolean } {
   const findings: CanonicalFinding[] = [];
   let fenceFound = false;
-  for (const fence of text.matchAll(/^[ \t]*(`{3,}|~{3,})gstack-findings[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*\1[ \t]*$/gm)) {
+  for (const fence of text.matchAll(/^[ \t]*(`{3,}|~{3,})gstack-findings[ \t]*\r?\n(?:([\s\S]*?)\r?\n)??[ \t]*\1[ \t]*$/gm)) {
     fenceFound = true;
-    fence[2]!.split('\n').forEach((raw, i) => {
+    (fence[2] ?? '').split('\n').forEach((raw, i) => {
       const line = raw.trim();
       if (!line) return;
       let row: any;
@@ -88,6 +99,9 @@ function parseFences(text: string, errors: string[]): { findings: CanonicalFindi
       if (typeof row.suggested_owner === 'string') finding.suggested_owner = row.suggested_owner;
       if (Array.isArray(row.plan_items)) finding.plan_items = row.plan_items.filter((p: unknown): p is string => typeof p === 'string');
       if (typeof row.dimension === 'string') finding.dimension = row.dimension;
+      if (Number.isInteger(row.owner_quote) && row.owner_quote > 0) finding.owner_quote = row.owner_quote;
+      if (Number.isInteger(row.narrows_quote) && row.narrows_quote > 0) finding.narrows_quote = row.narrows_quote;
+      if (typeof row.resolves === 'string' && row.resolves.trim()) finding.resolves = row.resolves.trim();
       if (row.changes !== undefined) {
         if (!(CHANGES as readonly unknown[]).includes(row.changes)) { errors.push(`findings row ${i + 1}: changes ${JSON.stringify(row.changes)} is not one of ${CHANGES.join('|')}`); return; }
         finding.changes = row.changes;
@@ -173,46 +187,77 @@ export function parseRecordFindings(text: string): { findings: CanonicalFinding[
 }
 
 /** Run-bound findings.jsonl rows for one voice of one phase. */
-export function canonicalRows(findings: CanonicalFinding[], ctx: { run: string; phase: string; voice: Voice; model?: string }): FindingRow[] {
+/** Ids are `<run>-<phase>-<voice>-<n>`; a confirm round r > 1 qualifies them as `<run>-<phase>-r<r>-<voice>-<n>`. */
+export function canonicalRows(findings: CanonicalFinding[], ctx: { run: string; phase: string; voice: Voice; model?: string; round?: number }): FindingRow[] {
+  const stem = `${ctx.run}-${ctx.phase}${(ctx.round ?? 1) > 1 ? `-r${ctx.round}` : ''}-${ctx.voice}`;
   return findings.map((f, i) => ({
-    schema_version: 1, run: ctx.run, id: `${ctx.run}-${ctx.phase}-${ctx.voice}-${i + 1}`, phase: ctx.phase, voice: ctx.voice,
+    schema_version: 1, run: ctx.run, id: `${stem}-${i + 1}`, phase: ctx.phase, voice: ctx.voice,
     severity: f.severity, title: f.title, disposition: 'open',
     ...(ctx.model ? { model: ctx.model } : {}), ...(f.file ? { file: f.file } : {}), ...(f.line !== undefined ? { line: f.line } : {}),
     ...(f.fix ? { resolution: f.fix } : {}), ...(f.plan_items?.length ? { plan_items: f.plan_items } : {}),
     ...(f.local_id ? { source: f.local_id } : {}),
     ...(f.user_challenge ? { user_challenge: true } : {}), ...(f.urgent ? { urgent: true } : {}),
     ...(f.suggested_owner ? { suggested_owner: f.suggested_owner } : {}), ...(f.dimension ? { dimension: f.dimension } : {}),
-    ...(f.changes ? { changes: f.changes } : {}),
+    ...(f.changes ? { changes: f.changes } : {}), ...(f.owner_quote ? { owner_quote: f.owner_quote } : {}), ...(f.narrows_quote ? { narrows_quote: f.narrows_quote } : {}), ...(f.resolves ? { resolves: f.resolves } : {}),
   } as FindingRow));
 }
 
-export type ReconciliationDisposition = 'confirmed' | 'disagree' | 'new';
+/** `unverified`: the same file:line with no other shared evidence (titles unalike): associated, agreement unverified. */
+export type ReconciliationDisposition = 'confirmed' | 'unverified' | 'disagree' | 'new';
 export interface ReconciliationRow {
   outside_id: string; native_id: string | null; disposition: ReconciliationDisposition;
   /** Why this disposition: the matched location or title, or the parent's override reason. */
   resolution: string;
-  basis: 'file_line' | 'title' | 'override' | 'none';
+  basis: 'file_line' | 'file' | 'title' | 'override' | 'none';
   severity: { outside: Severity; native: Severity | null };
   /** A parent override's one shared proposal for both voices' user challenge; the gate renders it as option b. */
   proposal?: string;
 }
 export interface ReconciliationOverride { outside_id: string; native_id?: string | null; disposition: ReconciliationDisposition; resolution: string; proposal?: string }
 
-const tokens = (title: string) => new Set(title.toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(t => t.length > 2));
-function jaccard(a: Set<string>, b: Set<string>): number {
+/** A DX cap code (`CAP4:<path>:<item>`) names a location, not the problem, so title comparison skips it. */
+export const tokens = (title: string) => new Set(title.replace(/^\s*CAP[46]\s*:[^:]*:\s*/i, '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').split(/\s+/).filter(t => t.length > 2));
+export function jaccard(a: Set<string>, b: Set<string>): number {
   if (!a.size || !b.size) return 0;
   let inter = 0;
   for (const t of a) if (b.has(t)) inter++;
   return inter / (a.size + b.size - inter);
 }
+const capPath = (title: string) => /^\s*CAP[46]\s*:([^:]*):/i.exec(title)?.[1]!.trim();
+/** Title similarity. Two CAP-coded titles on different paths name different problems, so they never match. */
+export function titleScore(a: string, b: string): number {
+  const pa = capPath(a), pb = capPath(b);
+  if (pa !== undefined && pb !== undefined && pa !== pb) return 0;
+  return jaccard(tokens(a), tokens(b));
+}
+/** The voices name one problem: a title association or the parent's override. A shared location (file, or file:line with unrelated titles) associates two findings but never makes them one. */
+export const sameProblem = (r: ReconciliationRow) => !!r.native_id && (r.basis === 'title' || r.basis === 'override' || (r.basis === 'file_line' && !r.resolution.startsWith('same location')));
 const level = (s: Severity) => SEVERITIES.indexOf(s);
+/** A remedy compared as words: case, punctuation and spacing ignored. */
+export const remedyKey = (text: string | undefined) => (text ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const NEGATING = /\b(keep|leave|retain|not|no|never|without|avoid|remove|drop|revert|skip)\b|n't\b/;
+/** Opposite remedies: they name the same thing and exactly one of them keeps, drops or negates it. */
+function contradictory(a: string, b: string): boolean {
+  const ka = remedyKey(a), kb = remedyKey(b);
+  if (NEGATING.test(ka) === NEGATING.test(kb)) return false;
+  const words = (k: string) => new Set(k.split(' ').filter(t => t.length > 3 && !NEGATING.test(t)));
+  const wb = words(kb);
+  return [...words(ka)].some(t => wb.has(t));
+}
 
 /**
- * Structural reconciliation: a file:line match (±3 lines) is `confirmed`
- * unless severities differ by two or more levels (`disagree`); otherwise a
- * title overlap of at least half the words is `confirmed`; else `new`. Each
- * native finding is matched at most once. Overrides replace the structural
- * row for their outside id and must name ids from these two lists.
+ * Structural reconciliation. Findings associate by a title overlap of at least
+ * half the words (a leading CAP code ignored; never across two different files),
+ * or by file:line (±3 lines), or, when either finding has no line, by the same
+ * file. Association alone never
+ * confirms: a title association is `confirmed` only when both voices state the
+ * same remedy, `disagree` when severities differ by two or more levels or the
+ * remedies contradict (one keeps, drops or negates what the other changes),
+ * and otherwise `unverified` (remedies differ or one is missing); a
+ * location-only association is `unverified`; else `new`.
+ * Each native finding is matched at most once. Overrides (the parent's
+ * semantic reconciliation, with an optional shared `proposal`) replace the
+ * structural row for their outside id and must name ids from these two lists.
  */
 export function reconcile(native: FindingRow[], outside: FindingRow[], overrides: ReconciliationOverride[] = []): { rows: ReconciliationRow[]; native_only: string[]; errors: string[] } {
   const errors: string[] = [];
@@ -222,13 +267,15 @@ export function reconcile(native: FindingRow[], outside: FindingRow[], overrides
   for (const o of overrides) {
     if (!outsideIds.has(o.outside_id)) { errors.push(`override names unknown outside id ${o.outside_id}`); continue; }
     if (o.native_id && !nativeIds.has(o.native_id)) { errors.push(`override for ${o.outside_id} names unknown native id ${o.native_id}`); continue; }
-    if (!['confirmed', 'disagree', 'new'].includes(o.disposition)) { errors.push(`override for ${o.outside_id}: disposition ${JSON.stringify(o.disposition)} is not confirmed|disagree|new`); continue; }
+    if (!['confirmed', 'unverified', 'disagree', 'new'].includes(o.disposition)) { errors.push(`override for ${o.outside_id}: disposition ${JSON.stringify(o.disposition)} is not confirmed|unverified|disagree|new`); continue; }
     if (o.disposition !== 'new' && !o.native_id) { errors.push(`override for ${o.outside_id}: ${o.disposition} needs a native_id`); continue; }
     if (typeof o.resolution !== 'string' || !o.resolution.trim()) { errors.push(`override for ${o.outside_id}: resolution is required`); continue; }
     byOutside.set(o.outside_id, o);
   }
   const used = new Set<string>();
   const rows: ReconciliationRow[] = [];
+  const later: Array<[number, FindingRow]> = [];
+  const unmatched = (o: FindingRow): ReconciliationRow => ({ outside_id: o.id, native_id: null, disposition: 'new', resolution: 'not raised by the native voice', basis: 'none', severity: { outside: o.severity, native: null } });
   for (const o of outside) {
     const override = byOutside.get(o.id);
     if (override) {
@@ -238,30 +285,40 @@ export function reconcile(native: FindingRow[], outside: FindingRow[], overrides
         ...(typeof override.proposal === 'string' && override.proposal.trim() ? { proposal: override.proposal.trim() } : {}) });
       continue;
     }
+    const near = (n: FindingRow) => !!o.file && o.line !== undefined && n.file === o.file && n.line !== undefined && Math.abs(n.line - o.line) <= 3;
     let match: FindingRow | undefined;
-    let basis: ReconciliationRow['basis'] = 'none';
-    if (o.file && o.line !== undefined) {
-      match = native.find(n => !used.has(n.id) && n.file === o.file && n.line !== undefined && Math.abs(n.line - o.line!) <= 3);
-      if (match) basis = 'file_line';
+    let best = 0;
+    for (const n of native) {
+      if (used.has(n.id) || (o.file && n.file && o.file !== n.file)) continue;
+      const score = titleScore(o.title, n.title) + (near(n) ? 0.01 : 0);
+      if (score >= 0.5 && score > best) { best = score; match = n; }
     }
-    if (!match) {
-      const ot = tokens(o.title);
-      let best = 0;
-      for (const n of native) {
-        if (used.has(n.id)) continue;
-        const score = jaccard(ot, tokens(n.title));
-        if (score >= 0.5 && score > best) { best = score; match = n; }
-      }
-      if (match) basis = 'title';
-    }
-    if (!match) { rows.push({ outside_id: o.id, native_id: null, disposition: 'new', resolution: 'not raised by the native voice', basis: 'none', severity: { outside: o.severity, native: null } }); continue; }
+    const titled = !!match;
+    match ??= native.find(n => !used.has(n.id) && near(n));
+    if (!match && o.file) { later.push([rows.length, o]); rows.push(unmatched(o)); continue; }
+    if (!match) { rows.push(unmatched(o)); continue; }
     used.add(match.id);
-    const delta = Math.abs(level(match.severity) - level(o.severity));
-    rows.push({
-      outside_id: o.id, native_id: match.id, disposition: delta >= 2 ? 'disagree' : 'confirmed',
-      resolution: delta >= 2 ? `severity: native ${match.severity}, outside ${o.severity} (${basis === 'file_line' ? `${o.file}:${o.line}` : 'same title'})` : `both voices (${basis === 'file_line' ? `${o.file}:${o.line}` : 'same title'}): ${match.title}`,
-      basis, severity: { outside: o.severity, native: match.severity },
-    });
+    const basis: ReconciliationRow['basis'] = near(match) ? 'file_line' : 'title';
+    const where = near(match) ? `${o.file}:${o.line}` : 'same title';
+    if (!titled) {
+      rows.push({ outside_id: o.id, native_id: match.id, disposition: 'unverified', resolution: `same location, agreement unverified (${where}): ${match.title}`, basis, severity: { outside: o.severity, native: match.severity } });
+      continue;
+    }
+    const severity = { outside: o.severity, native: match.severity };
+    const pair = (disposition: ReconciliationDisposition, resolution: string) => rows.push({ outside_id: o.id, native_id: match!.id, disposition, resolution, basis, severity });
+    if (Math.abs(level(match.severity) - level(o.severity)) >= 2) { pair('disagree', `severity: native ${match.severity}, outside ${o.severity} (${where})`); continue; }
+    if (!match.resolution || !o.resolution) { pair('unverified', `same title, a remedy is missing (${where}): ${match.title}`); continue; }
+    if (contradictory(match.resolution, o.resolution)) { pair('disagree', `remedies conflict (${where}): native "${match.resolution}", outside "${o.resolution}"`); continue; }
+    if (remedyKey(match.resolution) !== remedyKey(o.resolution)) { pair('unverified', `same title, remedies differ (${where}): ${match.title}`); continue; }
+    pair('confirmed', `both voices, same remedy (${where}): ${match.title}`);
+  }
+  // Plan reviews name a file without a line: same file, a line missing on either side, once every title and line match is placed.
+  for (const [i, o] of later) {
+    const match = native.filter(n => !used.has(n.id) && n.file === o.file && (o.line === undefined || n.line === undefined))
+      .reduce<FindingRow | undefined>((b, n) => (!b || titleScore(o.title, n.title) > titleScore(o.title, b.title) ? n : b), undefined);
+    if (!match) continue;
+    used.add(match.id);
+    rows[i] = { outside_id: o.id, native_id: match.id, disposition: 'unverified', resolution: `same file, agreement unverified (${o.file}): ${match.title}`, basis: 'file', severity: { outside: o.severity, native: match.severity } };
   }
   return { rows, native_only: native.filter(n => !used.has(n.id)).map(n => n.id), errors };
 }
@@ -271,6 +328,8 @@ export interface ConsensusRecord {
   native: { model: string | null; findings: number; by_severity: Record<Severity, number> } | null;
   outside: { model: string | null; provider: string | null; findings: number; by_severity: Record<Severity, number> } | null;
   confirmed: number; disagree: number; new: number; native_only: number;
+  /** Same location, agreement unverified (absent on records written before it existed). */
+  unverified?: number;
   rows: ReconciliationRow[]; native_only_ids: string[];
   /** CONFIRMED requires both voices completed. */
   coverage: 'both' | 'native_only' | 'outside_only' | 'none';
@@ -288,7 +347,7 @@ export function consensusRecord(phase: string, native: { rows: FindingRow[]; mod
     schema_version: 1, phase,
     native: native ? { model: native.model ?? null, findings: native.rows.length, by_severity: bySeverity(native.rows) } : null,
     outside: outside ? { model: outside.model ?? null, provider: outside.provider ?? null, findings: outside.rows.length, by_severity: bySeverity(outside.rows) } : null,
-    confirmed: rows.filter(r => r.disposition === 'confirmed').length, disagree: rows.filter(r => r.disposition === 'disagree').length,
+    confirmed: rows.filter(r => r.disposition === 'confirmed').length, unverified: rows.filter(r => r.disposition === 'unverified').length, disagree: rows.filter(r => r.disposition === 'disagree').length,
     new: rows.filter(r => r.disposition === 'new').length, native_only: native && outside ? rec.native_only.length : (native?.rows.length ?? 0),
     rows, native_only_ids: native && outside ? rec.native_only : (native?.rows.map(r => r.id) ?? []),
     coverage: native && outside ? 'both' : native ? 'native_only' : outside ? 'outside_only' : 'none',
@@ -306,7 +365,7 @@ export function renderConsensus(c: ConsensusRecord, findings: FindingRow[]): str
     ...SEVERITIES.map(s => `  ${s.padEnd(15)} ${String(c.native?.by_severity[s] ?? '—').padEnd(28)} ${c.outside?.by_severity[s] ?? '—'}`),
     `  Findings        ${String(c.native?.findings ?? '—').padEnd(28)} ${c.outside?.findings ?? '—'}`,
     c.coverage === 'both'
-      ? `CONFIRMED ${c.confirmed} · DISAGREE ${c.disagree} · NEW (outside only) ${c.new} · native only ${c.native_only}. Both completed.`
+      ? `CONFIRMED ${c.confirmed} · SAME LOCATION, UNVERIFIED ${c.unverified ?? 0} · DISAGREE ${c.disagree} · NEW (outside only) ${c.new} · native only ${c.native_only}. Both completed.`
       : `Consensus: N/A (voice coverage: ${c.coverage.replace('_', ' ')}); confirmed counts require both voices.`,
     '',
     'Reconciliation (each outside finding against the native result):',

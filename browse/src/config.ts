@@ -16,6 +16,21 @@ import { mkdirSecure } from './file-permissions';
 import { safeUnlinkQuiet } from './error-handling';
 import { readConfigKey, resolveStateRoot } from '../../lib/state-root';
 import { remoteSlug } from '../../lib/remote-identity';
+import {
+  detectCloudSyncDir,
+  resolveRelocatedBrowseStateDir,
+  computeRelocatedProjectKey,
+  type CloudSyncMatch,
+  type CloudSyncDetectOptions,
+} from './cloud-sync';
+
+export { detectCloudSyncDir, computeRelocatedProjectKey, type CloudSyncMatch, type CloudSyncDetectOptions };
+
+export interface CloudSyncRelocation {
+  provider: string;
+  cloudRoot: string;
+  viaSymlink: boolean;
+}
 
 export interface BrowseConfig {
   projectDir: string;
@@ -25,6 +40,14 @@ export interface BrowseConfig {
   networkLog: string;
   dialogLog: string;
   auditLog: string;
+  cloudSyncRelocation?: CloudSyncRelocation;
+}
+
+export interface ResolveConfigOptions {
+  projectDir?: string;
+  platform?: NodeJS.Platform;
+  realpath?: (p: string) => string;
+  home?: string;
 }
 
 /**
@@ -59,30 +82,59 @@ export function getGitRoot(): string | null {
  */
 export function resolveConfig(
   env: Record<string, string | undefined> = process.env,
+  options?: ResolveConfigOptions,
 ): BrowseConfig {
+  const platform = options?.platform ?? process.platform;
+  const pathApi = platform === process.platform ? path : (platform === 'win32' ? path.win32 : path.posix);
+
   let stateFile: string;
   let stateDir: string;
   let projectDir: string;
+  let cloudSyncRelocation: CloudSyncRelocation | undefined;
 
   if (env.BROWSE_STATE_FILE) {
     stateFile = env.BROWSE_STATE_FILE;
-    stateDir = path.dirname(stateFile);
-    projectDir = path.dirname(stateDir); // parent of .gstack/
+    stateDir = pathApi.dirname(stateFile);
+    projectDir = env.BROWSE_PROJECT_DIR || pathApi.dirname(stateDir); // parent of .gstack/
   } else {
-    projectDir = getGitRoot() || process.cwd();
-    stateDir = path.join(projectDir, '.gstack');
-    stateFile = path.join(stateDir, 'browse.json');
+    projectDir = options?.projectDir ?? (getGitRoot() || process.cwd());
+    const defaultStateDir = pathApi.join(projectDir, '.gstack');
+    const detectOpts: CloudSyncDetectOptions = {
+      env,
+      platform,
+      home: options?.home,
+      realpath: options?.realpath,
+    };
+    const cloudMatch =
+      detectCloudSyncDir(projectDir, detectOpts) ??
+      detectCloudSyncDir(defaultStateDir, detectOpts);
+    if (cloudMatch) {
+      stateDir = resolveRelocatedBrowseStateDir(projectDir, env, detectOpts);
+      stateFile = pathApi.join(stateDir, 'browse.json');
+      cloudSyncRelocation = {
+        provider: cloudMatch.provider,
+        cloudRoot: cloudMatch.root,
+        viaSymlink: cloudMatch.viaSymlink,
+      };
+    } else {
+      stateDir = defaultStateDir;
+      stateFile = pathApi.join(stateDir, 'browse.json');
+    }
   }
 
-  return {
+  const config: BrowseConfig = {
     projectDir,
     stateDir,
     stateFile,
-    consoleLog: path.join(stateDir, 'browse-console.log'),
-    networkLog: path.join(stateDir, 'browse-network.log'),
-    dialogLog: path.join(stateDir, 'browse-dialog.log'),
-    auditLog: path.join(stateDir, 'browse-audit.jsonl'),
+    consoleLog: pathApi.join(stateDir, 'browse-console.log'),
+    networkLog: pathApi.join(stateDir, 'browse-network.log'),
+    dialogLog: pathApi.join(stateDir, 'browse-dialog.log'),
+    auditLog: pathApi.join(stateDir, 'browse-audit.jsonl'),
   };
+  if (cloudSyncRelocation) {
+    config.cloudSyncRelocation = cloudSyncRelocation;
+  }
+  return config;
 }
 
 function isIgnoredByGit(projectDir: string, relPath: string): boolean {
@@ -100,12 +152,113 @@ function isIgnoredByGit(projectDir: string, relPath: string): boolean {
   }
 }
 
+function gitExcludePath(projectDir: string): string | null {
+  try {
+    const proc = Bun.spawnSync(['git', 'rev-parse', '--git-path', 'info/exclude'], {
+    windowsHide: true,
+      cwd: projectDir, stdout: 'pipe', stderr: 'pipe',
+      timeout: 2_000,
+    });
+    if (proc.exitCode !== 0) return null;
+    const rel = proc.stdout.toString().trim();
+    return rel ? path.resolve(projectDir, rel) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Create the .gstack/ state directory if it doesn't exist.
  * Throws with a clear message on permission errors.
  */
-export function ensureStateDir(config: BrowseConfig): void {
+const emittedCloudRelocationNotices = new Set<string>();
+
+/** Reset one-time stderr notice tracking (for unit tests). */
+export function __resetCloudSyncNoticeForTest(): void {
+  emittedCloudRelocationNotices.clear();
+}
+
+const LEGACY_BROWSE_ARTIFACTS = [
+  'chromium-profile',
+  'browse.json',
+  'session-state.json',
+  'browse-states',
+  path.join('extensions', 'chromium-profile'),
+  'browse-console.log',
+  'browse-network.log',
+  'browse-dialog.log',
+  'browse-audit.jsonl',
+] as const;
+
+function hasLegacyBrowseArtifacts(legacyDir: string): boolean {
+  return LEGACY_BROWSE_ARTIFACTS.some((name) => fs.existsSync(path.join(legacyDir, name)));
+}
+
+function emitCloudSyncRelocationNotice(config: BrowseConfig): void {
+  if (!config.cloudSyncRelocation) return;
+  if (emittedCloudRelocationNotices.has(config.stateDir)) return;
+  emittedCloudRelocationNotices.add(config.stateDir);
+  const via = config.cloudSyncRelocation.viaSymlink ? ' (via symlink)' : '';
+  const legacyDir = path.join(config.projectDir, '.gstack');
+  const legacyStateFile = path.join(legacyDir, 'browse.json');
+  const legacyHint = hasLegacyBrowseArtifacts(legacyDir)
+    ? ` Existing browser files in "${legacyDir}" (chromium-profile, extensions/chromium-profile, browse.json, session-state.json, browse-states/, browse-*.log, browse-audit.jsonl) were left untouched; stop any prior daemon with BROWSE_STATE_FILE="${legacyStateFile}" and remove only those browser files (keep non-browser files in .gstack/).`
+    : '';
+  console.error(
+    `[browse] Notice: "${config.projectDir}" is inside a cloud-synced folder (${config.cloudSyncRelocation.provider}${via}). ` +
+    `Storing browse state and Chromium profile locally at "${config.stateDir}" to prevent cloud sync storms and credential uploads.${legacyHint} ` +
+    `(Set BROWSE_STATE_FILE to override.)`,
+  );
+}
+
+function assertOwnedPrivateEntry(targetPath: string, kind: 'file' | 'dir', label: string): void {
+  let st: fs.Stats;
   try {
+    st = fs.lstatSync(targetPath);
+  } catch (err: any) {
+    throw new Error(`Refusing to use untrusted ${label} ${targetPath}: cannot verify (${err?.code || err?.message})`);
+  }
+  const uid = process.geteuid?.() ?? process.getuid?.();
+  if (
+    st.isSymbolicLink() ||
+    (kind === 'file' ? !st.isFile() : !st.isDirectory()) ||
+    (uid !== undefined && st.uid !== uid) ||
+    (st.mode & 0o022) !== 0
+  ) {
+    throw new Error(`Refusing to use untrusted ${label} ${targetPath}: must be an owned non-symlink ${kind} without group/world write bits`);
+  }
+}
+
+/**
+ * Validate a relocated state file and its containing directories before reading
+ * browse.json on reuse/status/stop paths (#5258). Fails closed on symlinks,
+ * foreign ownership, or group/world-writable permissions; returns silently when
+ * the relocated directory or state file does not exist yet.
+ */
+export function assertTrustedRelocatedStateFile(config: BrowseConfig): void {
+  if (!config.cloudSyncRelocation || process.platform === 'win32') return;
+  try {
+    fs.lstatSync(config.stateDir);
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return;
+    throw new Error(`Refusing to use untrusted relocated state directory ${config.stateDir}: cannot verify (${err?.code || err?.message})`);
+  }
+  assertOwnedPrivateEntry(config.stateDir, 'dir', 'relocated state directory');
+  try {
+    fs.lstatSync(config.stateFile);
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return;
+    throw new Error(`Refusing to use untrusted relocated state file ${config.stateFile}: cannot verify (${err?.code || err?.message})`);
+  }
+  assertOwnedPrivateEntry(config.stateFile, 'file', 'relocated state file');
+}
+
+export function ensureStateDir(config: BrowseConfig): void {
+  const stateDirExisted = fs.existsSync(config.stateDir);
+  try {
+    if (config.cloudSyncRelocation) {
+      mkdirSecure(path.dirname(config.stateDir));
+    }
     mkdirSecure(config.stateDir);
   } catch (err: any) {
     if (err.code === 'EACCES') {
@@ -117,42 +270,51 @@ export function ensureStateDir(config: BrowseConfig): void {
     throw err;
   }
 
+  if (config.cloudSyncRelocation) {
+    assertTrustedRelocatedStateFile(config);
+    if (!stateDirExisted) {
+      emitCloudSyncRelocationNotice(config);
+    }
+  }
+
   // Load-bearing guard: a self-contained ignore INSIDE the state dir so its
   // contents can NEVER be `git add`-ed, regardless of the project's own
-  // .gitignore (which may be absent, or the append below may silently fail).
-  // The state dir holds session-state.json (live cookies + localStorage/
-  // sessionStorage tokens) and browse-network.log / browse-audit.jsonl
-  // (captured request headers can carry bearer tokens). Written unconditionally,
-  // synchronously, before return — the project-.gitignore dance below is now
-  // redundant safety, kept so `.gstack/` still reads as ignored in git status.
+  // ignore rules. The state dir holds session-state.json (live cookies +
+  // localStorage/sessionStorage tokens) and browse-network.log /
+  // browse-audit.jsonl (captured request headers can carry bearer tokens).
+  // Written unconditionally, synchronously, before return.
   try {
     fs.writeFileSync(path.join(config.stateDir, '.gitignore'), '*\n');
   } catch {
-    // Best-effort; the project-.gitignore path below is the fallback.
+    // Best-effort; the repository's info/exclude below is the fallback.
   }
 
-  // Ensure .gstack/ is in the project's .gitignore
-  // First, check if git already ignores .gstack/ (via global excludes, .git/info/exclude, or parent .gitignore)
-  if (isIgnoredByGit(config.projectDir, '.gstack/')) return;
+  // Never write .gstack/ or touch .git/info/exclude inside projectDir when
+  // stateDir was relocated out of projectDir/.gstack (e.g. cloud-synced dir
+  // or custom BROWSE_STATE_FILE outside the project).
+  if (config.cloudSyncRelocation) return;
+  if (path.resolve(config.stateDir) !== path.resolve(config.projectDir, '.gstack')) return;
 
-  const gitignorePath = path.join(config.projectDir, '.gitignore');
+  // Ensure git reads .gstack/ as ignored through the repository's own
+  // info/exclude, never the project's .gitignore: that file is tracked, and
+  // editing it mid-/ship changes the tree after pregate (PREGATE_STALE, #3560).
+  if (isIgnoredByGit(config.projectDir, '.gstack/')) return;
+  const excludePath = gitExcludePath(config.projectDir);
+  if (!excludePath) return;
   try {
-    const content = fs.readFileSync(gitignorePath, 'utf-8');
+    const content = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, 'utf-8') : '';
     if (!content.match(/^\.gstack\/?$/m)) {
-      const separator = content.endsWith('\n') ? '' : '\n';
-      fs.appendFileSync(gitignorePath, `${separator}.gstack/\n`);
+      const separator = content === '' || content.endsWith('\n') ? '' : '\n';
+      fs.mkdirSync(path.dirname(excludePath), { recursive: true });
+      fs.appendFileSync(excludePath, `${separator}.gstack/\n`);
     }
   } catch (err: any) {
-    if (err.code !== 'ENOENT') {
-      // Write warning to server log (visible even in daemon mode)
-      const logPath = path.join(config.stateDir, 'browse-server.log');
-      try {
-        fs.appendFileSync(logPath, `[${new Date().toISOString()}] Warning: could not update .gitignore at ${gitignorePath}: ${err.message}\n`);
-      } catch {
-        // stateDir write failed too — nothing more we can do
-      }
+    const logPath = path.join(config.stateDir, 'browse-server.log');
+    try {
+      fs.appendFileSync(logPath, `[${new Date().toISOString()}] Warning: could not update ${excludePath}: ${err.message}\n`);
+    } catch {
+      // stateDir write failed too — nothing more we can do
     }
-    // ENOENT (no .gitignore) — skip silently
   }
 }
 

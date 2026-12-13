@@ -18,7 +18,12 @@ A message that is not `ran` has this shape:
 
 Search this page for the words after `unavailable:` or `not run (`. Each
 section has a stable link anchor; the reason codes and anchors come from
-`lib/gate-outcomes.ts`, and a free test fails if a code has no section here.
+`lib/gate-outcomes.ts` and `lib/result-codes.ts`, and a free test verifies every
+emitted anchor resolves to its target file.
+
+> **Running a Capy crew, pre-gate, merge queue, or eval wave?** Crew, pre-gate,
+> ship-queue, receipt, token-budget, unattended-artifact, and field-wave codes
+> live in [crew/docs/troubleshooting.md](../crew/docs/troubleshooting.md).
 
 <a id="gstack-doctor"></a>
 ### Check readiness before a skill runs
@@ -26,18 +31,1881 @@ section has a stable link anchor; the reason codes and anchors come from
 Run `~/.claude/skills/gstack/bin/gstack-doctor` (other hosts: `./setup --status`
 in your gstack checkout prints the doctor's absolute path). It prints one row
 each for the install, state root, Bun, hooks, Codex, the cached Codex model
-check, artifacts sync, the browse bundle, the other compiled binaries, the
-/cso native helper, Claude Code, the largest session journal and recent
+check, artifacts sync, the browse bundle, the other compiled binaries,
+Claude Code, the largest session journal and recent
 /autoplan guard codes. Each row is `ok`, `warn`,
 `not configured` or `fail` with its fix; only `fail` exits non-zero. It makes
 no paid call: the Codex rows report the cached model check and its age, and
 `--live` runs that check once. Paste its output into bug reports.
 
+<a id="doctor-scan-repo"></a>
+### Scan an untrusted repository before opening it (`gstack-doctor --scan-repo`)
+
+Run `~/.claude/skills/gstack/bin/gstack-doctor --scan-repo [path] [--json]`
+before opening or running Git, an IDE, a Dev Container, or an agent inside an
+untrusted repository (omitting `path` scans the current directory). The scan is
+strictly static and read-only in pure TypeScript: it never runs `git`, shells,
+or files from the target repository, refuses symlinks that point outside the
+repository root, and fails closed if a config file is unreadable, oversized, or
+malformed. It is designed for quiescent untrusted checkouts prior to opening
+(using component-wise symlink containment, `O_NOFOLLOW | O_NONBLOCK` opens,
+Linux `/proc/self/fd` verification, and POSIX inode checks rather than native
+FFI against concurrent local filesystem mutators).
+
+It checks five threat classes:
+
+- **Git config, hooks, and attributes** — `.git/config`, `config.worktree`,
+  bare-repository `config`/`hooks/`, `.gitmodules`, `.gitconfig`,
+  `.git/hooks/*` (non-`.sample` files), `.gitattributes` (root and nested),
+  and `.git` worktree `gitdir:` / `commondir` pointers for execution hooks,
+  shell aliases, credential helpers, `ext::` transports, custom
+  filter/diff/merge drivers, or out-of-root redirects.
+- **IDE auto-run and executable overrides** — `.vscode/tasks.json` (JSONC and
+  Unicode-escape aware) for `runOptions.runOn: folderOpen` or custom shell
+  overrides, plus `.vscode/settings.json` (including language override blocks)
+  and root or subdirectory `*.code-workspace` files (including `path` and
+  `file://` member folders) for executable and terminal environment overrides.
+- **Dev Containers** — `.devcontainer.json`, `.devcontainer/*/devcontainer.json`,
+  and structurally parsed `dockerComposeFile` YAML files for host-side
+  `initializeCommand`, `privileged` flags, unconfined capabilities, and
+  sensitive host mounts (`mounts`, `workspaceMount`, and `runArgs` touching
+  `docker.sock`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, bare `$HOME`
+  or `/home/<user>` / `/Users/<user>`, `/run`, `/etc`, or `/`).
+- **Repo-local agent and MCP configs** — `.mcp.json`, `.cursor/mcp.json`,
+  `.vscode/mcp.json`, `.claude/settings*.json`, `.codex/config.toml`, and
+  `.codex/hooks.json` for local commands, lifecycle hooks, environment
+  overrides, or disabled sandboxes.
+- **Invisible Unicode and bidirectional spoofing** — Unicode Tags
+  (`U+E0000..U+E007F`), bidirectional overrides/isolates/marks (Trojan Source),
+  and zero-width or variation-selector smuggling clusters in agent instructions.
+
+Exit codes: `0` clean, `1` findings or fail-closed warnings, `2` usage error.
+Pass `--json` for machine-readable output (`{ ok, root, scanned_files, findings, warnings }`).
+
+---
+
+## Quick answers
+
+Fast fixes for the most common setup, skill, and browser issues. The sections below cover every status, warning, and error message in depth.
+
+**Skill not showing up?** Run `./setup --status` from your gstack checkout. It
+prints every install (host, scope, version, skills directory, source checkout)
+and, for a `stale`, `missing` or `unregistered` row, the exact command that fixes
+it. The usual fix is to re-run setup from that row's source for that host, e.g.
+`cd ~/.claude/skills/gstack && ./setup` (Claude) or `cd ~/gstack && ./setup --host codex`.
+A project install lives in the project's `.claude/skills/gstack` or
+`.agents/skills/gstack`; run its `setup` from inside the project.
+
+**Cursor freezes on load, or an agent's gstack skills went missing after an upgrade?** Each checkout now renders skills only for the agents installed from it (#1694). `./setup --status` lists them; `./setup --host <name>` adds one back. Pruned copies are in `~/.gstack/backups/host-renders/<time>-<id>/`, with every path in its `prune.log` ([host renders pruned](#host-renders-pruned)).
+
+**`/browse` (or `/qa`, `/design-review`) says `NEEDS_ASIDE` or `ASIDE_NOT_RUNNING`?** That's the probe telling you it's about to use the fallback browser. Want Aside? Open the app and sign in — `aside --version` should print a version and `aside repl 'console.log("ok")'` should print `ok` — then re-run. gstack never installs it for you. Want the fallback on purpose while Aside is open? `GSTACK_SKIP_ASIDE=1` makes every skill, the renderer, and `./setup` treat Aside as absent. When Aside is absent the probe prints `NEEDS_ASIDE: <OS>` and skills trust that line for the macOS-only download pitch; `GSTACK_PLATFORM` overrides the OS it names, for tests and unusual hosts (set it in your shell — gstack never reads it from a project `.env`).
+
+**`/browse` missing or fails on the fallback browser?** `/browse` lives in the opt-in `browser` pack — install it with `cd ~/.claude/skills/gstack && ./setup --pack browser` (or `./setup --add-include browse`). If it is already installed and the fallback browser fails, rebuild it with `cd ~/.claude/skills/gstack && bun install --production --frozen-lockfile && bun run build`.
+
+**`/make-pdf` or `/diagram` can't render?** Same two paths: with Aside open they print through Aside (`bun run ~/.claude/skills/gstack/bin/gstack-render.ts some.html --screenshot /tmp/out.png` tests it directly, and its first line, `ENGINE=aside` or `ENGINE=browse`, names the browser that actually rendered); without it they use the bundled browser, so `bun run build` is the fix.
+
+**Stale install?** Run `/gstack-upgrade` — or set `auto_upgrade: true` in `~/.gstack/config.yaml`.
+On Codex and the other non-Claude hosts, upgrade from a terminal: find the
+checkout in the `source` column of `./setup --status`, then
+`cd <source> && git pull && ./setup --host <host>`, and start a new session.
+
+**Typing into a specific field with the fallback browser?** `browse type --selector '<css>' <text>`
+types into that element; bare `browse type <text>` types into whatever has focus.
+
+**State in the wrong place, or a setting that won't stick?** `~/.claude/skills/gstack/bin/gstack-paths --explain` shows which directory gstack uses for its state and why. See [docs/state-root.md](state-root.md).
+
+**Want shorter commands?** `cd ~/.claude/skills/gstack && ./setup --no-prefix` — switches from `/gstack-qa` to `/qa`. Your choice is remembered for future upgrades.
+
+**Don't use some skills?** `gstack-config set disabled_skills make-pdf,pair-agent` stops registering them on every host, so their descriptions stop loading into each session. Claude Code updates right away; other hosts on their next `./setup --host <name>` or `/gstack-upgrade`. Their files stay installed, so a skill that calls a disabled one still works (you get a warning). Typos are rejected with the closest skill name, `gstack-upgrade` can't be disabled, and `gstack-config set disabled_skills ""` re-enables everything.
+
+**Never use plan mode?** `gstack-config set plan_mode_preamble off` leaves the "Plan Mode Safe Operations" and "Skill Invocation During Plan Mode" sections (about 1.6 KB per skill) out of every installed skill on the next `./setup` run; the command prints the exact `./setup --refresh-registered` line that applies it. Claude Code then serves a render under `~/.gstack/render/claude` instead of the committed files. Commands marked "PLAN MODE EXCEPTION — ALWAYS RUN" keep their marker. `gstack-config set plan_mode_preamble on` (the default) and another `./setup` bring the sections back. It matters for Claude Code, Copilot and OpenCode: hosts without plan mode (Codex and others) never carry these sections.
+
+**Don't want gstack writing learnings to `~/.gstack`?** `gstack-config set operational_learnings off` stops operational and automatic learning writes right away (explicit user-stated non-operational `/learn` entries still work) and leaves the "Operational Self-Improvement" and "Capture Learnings" sections out of rendered skills on the next `./setup` run (persisting across `/gstack-upgrade`). `gstack-config set operational_learnings on` (the default) and another `./setup` turn them back on.
+
+**Want namespaced commands?** `cd ~/.claude/skills/gstack && ./setup --prefix` — switches from `/qa` to `/gstack-qa`. Useful if you run other skill packs alongside gstack.
+
+**Codex says "Skipped loading skill(s) due to invalid SKILL.md"?** Your Codex skill descriptions are stale. `${CODEX_HOME:-~/.codex}/skills/gstack` is a runtime directory, not the checkout: `./setup --status` shows the Codex row's source checkout. Fix: `cd <that source> && git pull && ./setup --host codex` — for a repo-local install, run it from inside the project.
+
+**Chromium install failed or hung during `./setup`?** The bundled browser is
+best-effort: setup records the reason, finishes registering every skill, and
+prints which skills are affected (`/qa`, `/qa-only`, `/design-review`,
+`/browse`, make-pdf, `/diagram`, `/pair-agent`). With Aside open, the browser
+skills keep running in Aside and only the fallback engine is missing;
+`/pair-agent` always needs the bundled browser. Fix the cause and re-run
+`./setup` (which preserves your saved packs and includes; add `--pack browser` if you also want `/browse`). Knobs:
+`GSTACK_PLAYWRIGHT_INSTALL_TIMEOUT=<seconds>` raises the download bound
+(default 600) on slow links; `GSTACK_SKIP_PLAYWRIGHT=1` skips the Chromium
+install entirely (CI, no-browser boxes); `GSTACK_CHROMIUM_NO_SANDBOX=1` is the
+fix when Chromium installs but cannot launch because the host blocks
+unprivileged user namespaces (Ubuntu 24.04+ AppArmor default, #2157).
+
+**Setup ended with "Not registered (a skill you own already uses the name; left untouched)"?**
+gstack only deletes or links over a skill entry it can prove it created: a
+symlink into gstack, a directory carrying the `.gstack-owned` marker `./setup`
+writes into every directory it creates, or a SKILL.md that is byte-identical to
+gstack's or carries the generated `<!-- AUTO-GENERATED from ... -->` banner. A
+`qa/` or `ship/` you wrote yourself is left untouched by `./setup`,
+`gstack-relink`, and both prefix-mode flips, and the linker names it in the
+final summary. Rename or move yours, or switch modes (`./setup --prefix` /
+`--no-prefix`) so the names stop colliding. If you started your own skill from
+a generated gstack SKILL.md and then edited it, that file is moved to
+`~/.gstack/backups/skills/<timestamp>/<skill>/SKILL.md` before gstack's is
+linked in, never deleted.
+
+## Install check (`gstack-doctor --check`) and the Capy installer
+
+`gstack-doctor --check` prints one `PASS | FAIL | SKIP <id>` row per component
+and ends with `gstack: ok <revision> for=<workflow>` (exit 0) or
+`gstack: fail <id,id>` (exit 1). Every FAIL row carries a `fix:` clause and one
+of the codes below. Read the trailer directly; never pipe `--check` through
+`tail` or another command whose exit status would replace the doctor's
+(docs/capy-install.md).
+
+<a id="doctor-component-missing"></a>
+### `FAIL <id> — <detail>; fix: <command> (COMPONENT_MISSING; ...)`
+
+**Meaning.** A component the selected workflow needs (`--for <skill>`,
+`--require <csv>`, or by default every host profile installed from this
+checkout) is not installed, not built, not current, or not authenticated. The
+row names it: `claude` or `codex` (a host profile missing or stale), `patch`
+(the Codex render lacks the model behavioral patch), `codex-cli` (the Codex CLI
+is required and absent or not logged in), `browse-bundle` or `browser` (Chromium
+does not launch or render).
+
+**Fix.** Run the command in the row's `fix:` clause. For `browser`, that is
+`<checkout>/bin/gstack-browser-ensure`, which installs Chromium on first use
+when the installer skipped it (`SKIP browser (lazy; ...)`).
+
+**Expected result.** The row turns `PASS` and the trailer reads `gstack: ok`.
+
+<a id="doctor-runtime-below-minimum"></a>
+### `FAIL runtime — bun <version> ... (RUNTIME_BELOW_MINIMUM; ...)`
+
+**Meaning.** The Bun on `PATH` is absent, below gstack's security floor
+(1.3.3: older Bun ignores the no-autoload compile flags, see
+[bun-too-old](#bun-too-old)) or below the supported minimum (1.4.2, the CI pin
+and `engines.bun`). The dashboard (`gstack-doctor` without `--check`) warns on
+an untested version; `--check` fails it, because a gate run on an untested
+runtime is the incident this check exists for. The default Capy cloud image
+ships 1.3.14, so a fresh Capy machine fails here until the installer upgrades
+Bun.
+
+**Fix.** `bin/gstack-capy-install` upgrades Bun through setup's
+checksum-verified recipe before running `./setup`. By hand: download
+`https://bun.sh/install`, verify its SHA-256 against `GSTACK_BUN_INSTALL_SHA`
+in `bin/gstack-bun-version.sh`, then `BUN_VERSION=1.4.2 bash <file>` and
+re-run `./setup`.
+
+<a id="doctor-project-pin-mismatch"></a>
+### `FAIL pins — bun <version> outside engines.bun >=1.4.2 (package.json:<line>; ...) (PROJECT_PIN_MISMATCH; ...)`
+
+**Meaning.** The target project (`--project <path>`, default the git toplevel
+of the current directory, never the gstack checkout) pins a Bun or Node
+version the running one does not satisfy. Pins come from `package.json`
+(`packageManager`, `engines`), `.tool-versions`, `.nvmrc`, `.bun-version` and
+`bun-version:` / `node-version:` lines in `.github/workflows/*.yml`. A range
+(`>=1.4.2`) and an exact pin are told apart, and a CI pin keeps its platform
+lane: a Windows job's pin never fails a Linux run. The dashboard warns; `--check`
+fails. The row is `SKIP pins (no bun to evaluate the project pins)` when Bun
+is absent, never silent.
+
+**Fix.** Install the pinned version for this platform (the row names each
+constraint with its source), or change the project's pin. On Capy the row's
+fix is the exact bootstrapper command, `bash <skill>/scripts/install.sh`
+(the same command without `--check`): it installs the pinned Bun when the pin
+names a verified version and ends `gstack: ok`, or stops with
+`RUNTIME_PIN_CONFLICT` naming the pin to raise.
+
+<a id="doctor-revision-unmet"></a>
+### `FAIL revision — installed <version> (requested <ref>) (REVISION_UNMET; ...)`
+
+**Meaning.** `--revision <ref>` asked the doctor to certify a specific gstack
+revision (a VERSION string, tag, branch or commit) and the checkout is at
+another. An unmet revision is never `ok`.
+
+**Fix.** Move the checkout: `<checkout>/bin/gstack-upgrade` (the tip of the default
+branch; `/gstack-upgrade` interactively), or
+`git -C <checkout> fetch origin && git -C <checkout> checkout <ref> && ./setup`.
+`bin/gstack-capy-install --revision <ref>` never moves an existing checkout; it
+reports `gstack: ok <installed> (requested <ref>; run <checkout>/bin/gstack-upgrade to move)`.
+
+<a id="capy-install-runtime-conflict"></a>
+### `gstack-capy-install: Bun conflict: gstack needs >=<minimum>, <project> pins <constraint> (RUNTIME_PIN_CONFLICT; ...)`
+
+**Meaning.** The installer installs one verified Bun archive: gstack's
+supported minimum, or the project's exact pin when that pin is above the
+minimum and listed in the message's `verified archives:`. Here the two do not
+meet (for example the project pins `bun@1.3.14`, or a version gstack has no
+verified archive for), so the installer changed nothing and stopped before
+`./setup`.
+
+**Fix.** Pin a verified version in the project, upgrade gstack to a release
+that verifies the pinned version, or install gstack on a machine whose Bun the
+project accepts. `--project <path>` names
+the project whose pins apply.
+
+<a id="browser-ensure-failed"></a>
+### `gstack-browser-ensure: NEEDS_SETUP ... (BROWSER_UNAVAILABLE; ...)`
+
+**Meaning.** The first browser skill run on a machine installed without
+Chromium (`SKIP browser (lazy; gstack-browser-ensure installs on first use)`)
+tried to install it through `bun x playwright install chromium` under setup's
+lock, or Chromium is installed but does not launch.
+
+**Fix.** Read the installer output above: offline or proxied machines need
+network access to the Playwright CDN; on Ubuntu 24.04+ an AppArmor
+user-namespace error needs `GSTACK_CHROMIUM_NO_SANDBOX=1`; then re-run
+`<checkout>/bin/gstack-browser-ensure`. `--with-browser` on the installer
+front-loads the install on machines that want it now.
+
+<a id="chromium-sandbox-unavailable"></a>
+### `Chromium could not start its sandbox: this Linux host does not let unprivileged users create user namespaces …`
+
+**Meaning.** Chromium aborted with `No usable sandbox!` (its own line is
+printed below gstack's). The host denies unprivileged user namespaces: stock
+Ubuntu 23.10+ under AppArmor, a container's seccomp profile, or
+`user.max_user_namespaces=0`. browse prints it after `Server failed to
+start:`, and `gstack-design-build preflight` prints it as
+`DESIGN_BUILD: unrendered code=BROWSER_SANDBOX`. gstack never turns the
+sandbox off on its own: it already does so for root, CI, `CONTAINER` and
+Docker's `/.dockerenv`, and everywhere else that is your call.
+
+**Fix.** Either allow unprivileged user namespaces (on Ubuntu,
+`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` or an
+AppArmor profile for Chromium, per the link in Chromium's line; elsewhere,
+raise `user.max_user_namespaces`), or set `GSTACK_CHROMIUM_NO_SANDBOX=1` in
+the shell that runs gstack. Use the variable only for pages you trust: without
+the sandbox, a page that exploits a Chromium bug can reach your files and
+accounts. Then rerun.
+
+<a id="capy-install-preflight-failed"></a>
+### `gstack-capy-install: preflight: <tool> not found (INSTALL_PREFLIGHT_FAILED; ...)`
+
+**Meaning.** The installer checks `git`, `curl`, `node` and `jq` before
+`./setup`, and installs Bun when it is absent or below the supported minimum.
+One of them is missing, or the Bun install script's checksum did not match
+`GSTACK_BUN_INSTALL_SHA` (the download is discarded, nothing runs).
+
+**Fix.** Install the named tool (`apt-get install -y jq`, Node from nodejs.org
+or nvm), then re-run `bin/gstack-capy-install`. A checksum mismatch means the
+upstream installer changed: update `GSTACK_BUN_INSTALL_SHA` only after
+reviewing the new script.
+
+<a id="capy-install-launch-file-unwritable"></a>
+### `gstack: fail launch-file — could not write the launch file <path>; fix: ... (LAUNCH_FILE_UNWRITABLE)`
+
+**Meaning.** The doctor passed, but `bin/gstack-capy-install` could not write
+the launch file (`GSTACK_LAUNCH_FILE`, the sourceable mode-0600 copy of the
+`GSTACK_LAUNCH` assignments beside the install verdict). The file is part of the
+ok verdict: without it a caller would be left with only the line and the
+re-typing path that leaked an environment in GSTA-96, so the run fails instead.
+The directory under the state root is unwritable, or a temp file could not be
+moved into place.
+
+**Fix.** Make the verdict directory writable, or set `GSTACK_STATE_ROOT` to a
+writable directory, then re-run `bin/gstack-capy-install`.
+
+<a id="project-floor-unmet"></a>
+### `WARN floor — installed <v> is below the floor <f> that <project>/.gstack/ship-policy.json declares (min_gstack_version); fix: ... (PROJECT_FLOOR_UNMET)` / trailer note `floor=<f> (<file>)`
+
+**Meaning.** The project you work in declares the oldest gstack it wants its
+crew on, as `min_gstack_version` in its `.gstack/ship-policy.json` (the same
+key `gstack-ship-queue` validates; a file holding only that key is valid), and
+this machine's checkout is older. One commit in the project replaces a
+crew-wide "upgrade to <v>" broadcast: every machine's next session check says
+so and names the command. It is a project rule, not a security minimum, so
+the row is a WARN and the trailer stays `gstack: ok` with a `floor=<f>
+(<file>)` note and a `fix:` note; only the supported minimum
+(`REVISION_BELOW_MINIMUM`) fails a session for being old.
+
+The row compares the version this checkout reads policies as, the same one
+`validatePolicy` uses: VERSION, or the newest policy key the checkout knows
+when that is later, so an unstamped main checkout that already reads the
+floor's keys passes (`installed <v>, reads policies as <r>`).
+
+When the floor is also above the newest stable gstack release, the row says
+`and no release meets this floor yet: the newest stable gstack is <s>` and
+offers no fast-forward, and the trailer note is `floor=<f> (<file>; no release
+meets this floor yet)` with no `fix:`: upgrading cannot clear it.
+
+**Fix.** Run the fix once before the first workflow: on Capy, `bash
+<skill>/scripts/install.sh --for <skill>` fast-forwards a clean checkout to
+origin and reinstalls in one step (`SELF_UPGRADE: done`); elsewhere
+`bin/gstack-upgrade`. If the row says no release meets the floor, run nothing:
+the project lowers `min_gstack_version` to the stable release named
+(`gstack-ship-policy validate` refuses a floor above stable,
+[POLICY_FLOOR_ABOVE_STABLE](../crew/docs/troubleshooting.md#policy-floor-above-stable)).
+
+<a id="project-node-pin-unmet"></a>
+### `WARN pins — node <v> outside <pin> (<file>); node read from <path> (node pin only; bun pins pass); fix: ... (PROJECT_NODE_PIN_UNMET)`
+
+**Meaning.** The project's Node pin is not met by the Node first on PATH (a
+Capy image's Node behind the pin, say), while every Bun pin is met. gstack's
+own commands run on Bun, and the project's tests usually select their Node
+themselves (nvm, the CI matrix), so this is advisory: the trailer stays ok. A
+Bun pin that is unmet, with or without a Node gap, is still `FAIL pins`
+(`PROJECT_PIN_MISMATCH`).
+
+**Fix.** When this machine will run the project's tests, run the row's fix: the
+Capy skill installer installs an exact pin into gstack's runtime store and
+launches it through the `GSTACK_LAUNCH` PATH; otherwise `nvm install <pin>`
+and put it first on PATH. A range pin (`>=24.22.1`) needs a Node you install
+yourself; or change the pin in the project.
+
+<a id="upgrade-skipped"></a>
+### `WARN behind — installed <v> is <n> commits behind origin (latest <ver>) and the session-start upgrade was skipped: <reason>; fix: <command> (UPGRADE_SKIPPED|UPGRADE_BUSY|UPGRADE_REFUSED)` / trailer note `behind=<n> (latest: <ver>); upgrade skipped: <reason> (<CODE>); fix: <command>`
+
+**Meaning.** An install-mode session start above the supported minimum found
+the checkout behind origin and could not fast-forward it: the checkout is
+dirty, diverged or pinned (`UPGRADE_REFUSED`), another live session holds a
+lease or a /gstack-ship or review run is open on the state root (`UPGRADE_BUSY`,
+[deferred](#upgrade-busy)), `bin/gstack-upgrade` is missing, or the session is a
+`--for review-voice` reviewer, which never moves a checkout a lane may share
+(`UPGRADE_SKIPPED`). Nothing was changed, the doctor certified the installed
+revision, and the trailer stays `gstack: ok` with the notes above: a gap
+above the minimum is never a hard fail. The verdict records the installed
+revision, so a lane that is behind reports it (`behind=` rides every report).
+
+**Fix.** A `behind=` of 1 or more calls for the newer gstack before the next
+workflow: clear the named cause, then run `bin/gstack-upgrade` after a refusal
+is resolved, or the Capy skill installer again once the lease holder finishes.
+While the cause is not yours to clear (another session's lease, an open /gstack-ship
+or review run), report the trailer and work on the certified revision until it
+clears. Below the supported minimum the bootstrapper fails
+`revision` instead (`REVISION_BELOW_MINIMUM`).
+
+<a id="pin-unreasoned"></a>
+### `SELF_UPGRADE: pin overridden (<pin>, with no recorded reason, and the oldest commit this checkout lacks is <h>h old; ...) (PIN_UNREASONED)` / trailer note `stale=<h>h`
+
+**Meaning.** Capy threads run gstack's latest main at least daily (R75). A Capy
+session start in install mode (`--for <skill>`, a workflow boundary) found the
+checkout more than 24 hours behind origin's default branch, by the commit time
+of the oldest commit it lacks, and pinned by `GSTACK_CAPY_SELF_UPGRADE=off`,
+`GSTACK_CAPY_AUTO_UPGRADE=0`, a detached HEAD (`--revision`) or another branch,
+with no recorded reason. It checked out the default branch where needed and
+fast-forwarded. A dirty or diverged checkout is still never moved, and a live
+workflow lease, eval run or open /gstack-ship or review run still defers the upgrade
+(`UPGRADE_BUSY`). On
+`--check` the trailer carries `stale=<h>h` with the install as its fix; run that
+fix before the next workflow, as for any `behind=` of 1 or more.
+
+**Fix.** Nothing, when the pin was not deliberate. To keep a pin, record why:
+`GSTACK_PIN_REASON=<why>` in the session's environment, or
+`git -C <checkout> config gstack.pinReason "<why>"`; the trailer then reads
+`stale=<h>h (pinned: <why>)` and the checkout stays where it is.
+
+<a id="upgrade-refused"></a>
+### `gstack-upgrade: <cause>; nothing was changed; fix: <command> (UPGRADE_REFUSED)`
+
+**Meaning.** `bin/gstack-upgrade` moves a checkout only by fast-forward to the
+tip of its remote default branch. It refused before changing anything: the
+directory is not a gstack checkout, HEAD is detached or on another branch (a
+pin), a tracked file is modified (the root `SKILL.md` that setup renders for
+`disabled_skills` or `plan_mode_preamble off` doesn't count while its bytes
+match a fresh render for your current settings), a local commit is not on the
+remote branch,
+the incoming release's Bun floor is above the Bun on PATH, or another updater
+holds `<state root>/.setup-lock`. It never stashes, resets or discards.
+A `tracked-by-project` or `version-reverted` cause has its own section:
+[an enclosing project tracks the install](#auto-update-tracked-by-project).
+
+**Fix.** Resolve the named cause with the printed command (commit or move the
+listed changes, check out the default branch, move local commits to another
+branch), then re-run `bin/gstack-upgrade`. A reinstall that failed after the
+fast-forward is completed by the next run (`reinstall pending from <version>`).
+For `another gstack updater holds <state root>/.setup-lock (pid <n>)`, wait
+for that update to finish. If no gstack update is running (`kill -0 <n>`
+fails, or the pid reads `unknown` because the holder was killed before it
+wrote one), remove the lock with `rm -rf <state root>/.setup-lock` and
+re-run. See [how gstack's shell locks work](#shell-locks).
+
+<a id="shell-locks"></a>
+### Two gstack updates, setups or config writes ran at once (Ubuntu 26.04, uutils `mkdir`)
+
+**Meaning.** gstack's shell locks (the updater's `.setup-lock`, the config
+lock `.config-yaml.lock`, the install registry, the developer profile,
+settings.json, the Chromium install, the brain-sync drain, freeze and the
+lease directory) are lock directories. Older gstack held one when
+`mkdir <lock>` succeeded. Rust coreutils (uutils) 0.8.0, the `mkdir` on
+Ubuntu 26.04 and on GitHub's `ubuntu-latest` from 2026-11-09, reports success
+even when another process created the directory first, so two racing callers
+could both hold the lock: two updates moving one checkout, or two
+`gstack-config set` calls where one write dropped the other's key. GNU and
+BSD `mkdir` never did this.
+
+**Fix.** Upgrade gstack (`/gstack-upgrade`). Every lock is now taken by
+`gstack_lock_take` in `bin/gstack-lock.sh`: `mkdir` only makes the
+directory, and the holder is whoever creates its `pid` (or `owner`) file
+with the shell's noclobber redirect, which opens it `O_CREAT|O_EXCL`, so
+exactly one caller wins whatever `mkdir` reports. Waiting, stale-lock
+recovery and release are unchanged. A lock directory with no owner file
+inside, left by a process killed while taking it, still counts as held until
+the caller's own stale-lock rule clears it; when nothing is running, remove it
+with `rm -rf <lock>`. Re-set any config key you set during a concurrent write
+on 26.04 (`gstack-config get <key>` shows what stuck).
+
+<a id="upgrade-busy"></a>
+### `gstack-upgrade: live gstack sessions hold this installation: pid <p> (<age>m), ...; nothing was changed; fix: ... (UPGRADE_BUSY)` / `gstack-upgrade: a shared harness (capy-server, pid <p>) holds a lease <n>m old; ... (UPGRADE_BUSY)`
+
+**Meaning.** Several agents share this checkout (Capy subagents on one
+machine, say). Each session start writes a workflow lease,
+`<git dir>/gstack-leases/<harness pid>` (`bin/gstack-lease touch`, from
+`bin/gstack-skill-start`), and `bin/gstack-upgrade` refused before changing
+anything because a lease whose pid is alive and not in its own process
+ancestry exists: fast-forwarding would change gstack under a session
+mid-workflow. Leases older than 120 minutes are pruned; a lease whose
+process has exited never blocks, and neither does a stale one: each lease
+records its process's start identity, so a pid reused after a reboot or a
+machine wake (GBRA-105's lease named pid 379, which had become dbus-daemon)
+is reclaimed instead of blocking. The upgrader's own session (the pid chain it
+runs under) never counts for `bin/gstack-upgrade` run by hand, except under a
+shared harness: on Capy every tool call of every session runs under one
+`capy-server`, so a `capy-server` lease in the caller's chain may be a
+sibling's. `bin/gstack-upgrade` counts it until it is 120 minutes old, counted
+from the last renewal by any session on the machine (`a shared harness
+(capy-server, pid <p>) holds a lease <n>m old; …`, GST-396). A Capy install
+in install mode (`bin/gstack-capy-session`) counts it while that lease is under
+120 minutes old: an install run from inside a workflow that holds the lease
+(/gstack-ship's docs step, #3571) prints `SELF_UPGRADE: skipped (a gstack run in this
+session holds a workflow lease on this installation: pid <p> (<age>m
+<command>), so the upgrade waits until the lease is 120 minutes old; fix:
+<checkout>/bin/gstack-upgrade once the lease is 120 minutes old, or
+GSTACK_UPGRADE_FORCE=1 <checkout>/bin/gstack-upgrade when no other session uses
+this checkout (UPGRADE_BUSY))` and leaves the
+checkout where the run started. Each `gstack-skill-start` renews the lease
+and opens a run that its `gstack-skill-end` closes; a lease whose runs are all
+closed is idle and never counts (GST-1205).
+A run open on the state root defers the Capy install-mode upgrade whatever
+its lease's age (GST-1677): `SELF_UPGRADE: deferred (/gstack-ship run <id>
+(<ledger>) is open on this machine, so gstack stays at <version> until it
+ends (R75: upgrades wait for the workflow boundary); fix: <install> once the
+run ends (UPGRADE_BUSY))`, for a ship-budget ledger with no `closed_at`
+written in the last 6 hours, or `review run <token> (<file>)` for a review
+start under 120 minutes old that `gstack-review-log --finish` has not
+consumed. A run that provably ended stops deferring at once
+(`gstack-ship-run live` prints `RUN_HOLD_RELEASED:` for each, GST-3546): the
+harness it ran under has exited or the machine restarted, or its own run
+record in its checkout finished or was abandoned (the record belongs to the
+newest ledger on that checkout created before it opened). A
+stopped run keeps deferring, since it may still resume, and so does an open run on Capy's shared harness; end a run that
+stopped working with `gstack-ship-run abandon`.
+
+**Fix.** Wait for those sessions to finish (`bin/gstack-lease list` shows
+every lease with its age and `alive|idle|dead|stale`; a holder is named as
+`pid <p> (<age>m <command>)`), then re-run `bin/gstack-upgrade`. For the
+session's own run, or a shared-harness lease, re-run once the lease is 120
+minutes old. When you know no other session uses the checkout, `GSTACK_UPGRADE_FORCE=1 bin/gstack-upgrade`
+proceeds. At a Capy session start the same refusal appears as
+`SELF_UPGRADE: skipped (live gstack sessions hold this installation: ...)`,
+the doctor adds `WARN behind — … (UPGRADE_BUSY)` and the trailer stays
+`gstack: ok … (behind=<n> (latest: <v>); upgrade skipped: … (UPGRADE_BUSY); fix: …)`:
+the installed revision is above the supported minimum, so the session is
+certified and the note names the fix.
+
+<a id="upgrade-fetch-failed"></a>
+### `gstack-upgrade: could not reach origin (...) (UPGRADE_FETCH_FAILED)`
+
+**Meaning.** The remote default branch could not be listed or fetched (offline,
+proxy, credentials), so `--check` cannot say whether the checkout is current.
+It never reports `current` without the fetch.
+
+**Fix.** Check network access to the checkout's origin
+(`git -C <checkout> remote -v`), then re-run.
+
+<a id="revision-below-minimum"></a>
+### `gstack: fail revision — installed <v> is below the supported minimum <m> (<cause>); fix: ... (REVISION_BELOW_MINIMUM)`
+
+**Meaning.** `capy/support.env` on the remote default branch declares the
+oldest revision whose installer, trailer and fix lines are honest
+(`GSTACK_MIN_REVISION`), and this checkout is older. The Capy skill
+bootstrapper reads it from `FETCH_HEAD`, so even a checkout that predates the
+file learns it. `--check` only reports (`fast-forward available`); install
+mode fast-forwards a clean, unpinned checkout, reinstalls and rechecks under
+one lock. The cause names why nothing moved: `pinned by --revision`, `pinned:
+HEAD is detached`, `tracked files changed: <files>`, `diverged: ...` or
+`auto-upgrade disabled` (`GSTACK_CAPY_AUTO_UPGRADE=0`). `gstack-doctor --check
+--min-revision <m>` fails the revision row the same way.
+
+**Fix.** Run the fix clause: the bootstrapper without `--check`, or
+`<checkout>/bin/gstack-upgrade`. For a pin, drop `--revision` or pin a
+revision at or above the minimum. An interrupted install after the
+fast-forward leaves the trailer `fail`; the next install run completes it.
+
+<a id="capy-wrapper-stale"></a>
+### `FAIL wrapper — ... (CAPY_WRAPPER_STALE)` / `WARN wrapper — ...; owner action: ...` / `gstack-capy-skill: owner action — Drive copy is wrapper <n>, minimum <m>; ...`
+
+**Meaning.** The Capy skill folder is older than the checkout's
+`GSTACK_CAPY_MIN_WRAPPER` (`capy/support.env`). The doctor's `wrapper` row
+decides by the active wrapper's provenance (`GSTACK_CAPY_WRAPPER_REV` and
+`GSTACK_CAPY_WRAPPER_PATH`, exported by the bootstrapper): a current active
+wrapper passes, and a stale Drive copy elsewhere is a `WARN` row, an owner
+action that never fails the run. Without provenance (a direct
+`gstack-doctor --check`, or a pre-bootstrapper copy with no
+`GSTACK_CAPY_WRAPPER=` line, which reads as wrapper 0) it reads the Drive
+copies (`~/.capy/drive/*/skills/gstack/scripts/install.sh`, or only
+`GSTACK_CAPY_WRAPPER_PATH` when set), listing each with its revision: every
+copy a bootstrapper below the minimum is `WARN wrapper — every Capy skill copy
+is below the minimum wrapper <m> (it still works): ...` with the owner action,
+and it fails only when a copy is pre-bootstrapper (wrapper 0), which cannot
+hand over at all. A stale active wrapper is a `WARN` too: an older copy still
+works (`capy/support.env`). `bin/gstack-upgrade` runs the
+installer with the checkout's own copy as the active wrapper and never leaves
+a pending reinstall when the wrapper row is the only failure.
+
+**Fix.** This session: run the checkout's own copy,
+`bash <checkout>/capy/skill/gstack/scripts/install.sh --check --for <skill>`;
+it carries current provenance, so it certifies with the stale Drive copy left
+unchanged. Owner: copy `<checkout>/capy/skill/gstack/` over the Drive skill
+folder (on Capy, the user-scope Drive `skills/gstack/`), or have Capy re-sync
+it. The message recurs every session until the Drive copy changes. Agents never
+write the skill folder.
+
+<a id="bun-resolution-drift"></a>
+### `FAIL runtime — bun resolution drifted: recorded bun <v> at <path> (<rule>), now <current>; changed: <what>; fix: ... (BUN_RESOLUTION_DRIFT)`
+
+**Meaning.** Install and `--check` resolve Bun through one contract
+(`gstack_bun_resolve` in `bin/gstack-bun-version.sh`, twinned by `resolveBun`
+in `lib/pregate/runtime.ts`): the project's exact pin and gstack's install
+default in the runtime store (`<state root>/runtimes/bun/<version>/bun`),
+`$BUN_INSTALL/bin`, `~/.bun/bin`, then PATH; the first Bun that satisfies
+gstack's minimum and every project pin wins. Install records the pick in the
+install verdict for this checkout and project (`bun_path`, `bun_version`,
+`bun_rule`). The recorded Bun is gone, reports another version (replaced in
+place), or no longer satisfies gstack's minimum and the project's pins. A
+different candidate that would now resolve first (a store Bun another
+project's install published, a changed `BUN_INSTALL`) is not drift: `--check`
+keeps the recorded Bun, prints `note: the recorded bun ... stays certified`
+and names the installer run that records the new pick. The pregate's lanes and
+guards (`lib/pregate/runtime.ts`) and the workflow start refuse with this code
+when the Bun the verdict recorded is gone or changed.
+
+**Fix.** Run the row's fix: the installer, which records the current pick, or,
+when nothing eligible remains, re-downloads a verified Bun into the store. The
+next `--check` passes.
+
+<a id="bun-install-version-invalid"></a>
+### `gstack-capy-install: GSTACK_BUN_INSTALL_VERSION=<v> is not a verified Bun at or above gstack's supported minimum ...; fix: ... (BUN_INSTALL_VERSION_INVALID)`
+
+**Meaning.** `GSTACK_BUN_INSTALL_VERSION` overrides the Bun the installer
+downloads when no exact project pin decides (`GSTACK_BUN_DEFAULT`, 1.4.4). It
+must be listed in `GSTACK_BUN_VERIFIED` (a SHA-256-verified archive) and sit at
+or above the supported minimum (`GSTACK_BUN_TESTED`). Nothing was installed.
+
+**Fix.** Unset the variable, or set it to one of the verified versions the
+message lists.
+
+<a id="install-unverified"></a>
+### `INSTALL: fail verdict — <detail>; fix: ... (INSTALL_UNVERIFIED)`
+
+**Meaning.** On a Capy machine (`GSTACK_CAPY=1`, set by the `GSTACK_LAUNCH`
+line), an unattended or spawned workflow starts only with a passing install
+verdict (`<state root>/install-verdicts/<sha256 of the checkout path>/<sha256
+of the project directory, or none>.json`, named as `GSTACK_INSTALL_VERDICT`)
+for this checkout, its current HEAD and a
+workflow at least as wide as the one starting: a verdict for `--for autoplan`
+does not cover `qa`'s browser, and a planning-only pins SKIP does not cover a
+workflow that runs the repo's tests. `gstack-skill-start` printed this row and
+`GSTACK_RESULT: skill=<s> status=refused run=-`, exit 3. The same start refuses
+an unattended run whose Bun on PATH is below the supported minimum
+(`INSTALL: fail runtime ... (RUNTIME_BELOW_MINIMUM)`) on any host.
+
+**Fix.** Run the Capy skill installer (`scripts/install.sh --for <workflow>`)
+from the project directory the workflow will run in, since the verdict is
+keyed by that directory (GSTA-85), and launch with the `GSTACK_LAUNCH` line it
+prints. A verdict file that exists but cannot be read (`the install verdict at
+<file> is unreadable or has an unsupported schema_version`) is repaired the
+same way, by rerunning the installer.
+`GSTACK_ALLOW_UNSUPPORTED_RUNTIME=1` admits anyway (printed as
+`INSTALL_VERDICT: overridden`); record it as a deviation.
+
+---
+
+<a id="claude-md-skill-list"></a>
+### `warn CLAUDE.md the gstack section in <file> lists <n> skills; Claude Code lists installed skills itself, and a pasted list goes stale with each release`
+
+**Meaning.** `gstack-doctor` found a gstack section in `~/.claude/CLAUDE.md`
+or in this project's `CLAUDE.md` that enumerates skills: an `Available
+skills:` line, or eight or more `/skill` names. Older install prompts asked
+for that list (#3169). Claude Code already lists every installed skill with
+its description, and a pasted list goes stale with each release, so the agent
+can take a partial list as the complete set. Inside a gstack checkout the
+doctor skips gstack's own `CLAUDE.md`, which is its development guide, and
+names it as skipped in the `ok` line (#4324).
+
+**Fix.** Remove the pasted skill list from that section (keep any other gstack
+rules you wrote yourself). If you have the opt-in `browser` pack installed
+(`./setup --pack browser` or `./setup --add-include browse`), keep only the
+short browsing rule the doctor prints; on a default Core-10 install without
+`/browse`, you can remove the `## gstack` section altogether:
+
+```
+## gstack
+Use /browse from gstack for all web browsing. Never use mcp__claude-in-chrome__* tools.
+```
+
+**Expected result.** The next `gstack-doctor` run shows
+`ok CLAUDE.md no gstack section lists skills (...)`.
+
+## Setup and auto-update
+
+<a id="bun-too-old"></a>
+### `gstack needs Bun 1.3.3 or newer (1.4.2 recommended); found <version> at <path>. Nothing was installed or changed.`
+
+**Meaning.** Bun older than 1.3.3 silently ignores the build flags that stop
+gstack's compiled tools from reading a project's `.env`, so setup refuses it
+before writing anything. The same link appears on two warnings that do not stop
+setup: `warning: gstack is tested on Bun 1.4.2 (CI pin); found <version>` (1.3.3
+up to 1.4.2 works but is untested) and `warning: could not read the Bun version
+(...)` (setup continued; check `bun --version`).
+
+**Fix.**
+
+```bash
+bun upgrade
+./setup
+```
+
+**Expected result.** `bun --version` prints 1.4.2 or newer and setup finishes
+with no Bun warning.
+
+<a id="setup-bun-noninteractive"></a>
+### `SETUP_BUN_NONINTERACTIVE: cannot prompt to auto-install Bun <version> in a non-interactive shell.`
+
+**Meaning.** `./setup` needed to install or upgrade Bun (missing or below the
+security floor), but stdin, stdout, or stderr is not an interactive terminal
+(or `--quiet` was passed), and neither `--yes` nor `GSTACK_INSTALL_BUN=1`
+was set. Setup fails fast instead of hanging on a prompt.
+
+**What is kept.** Nothing was downloaded, unpacked, or changed.
+
+**Fix.** Opt into checksum-verified auto-install explicitly, or install Bun
+manually and re-run:
+
+```bash
+./setup --yes
+# or:
+GSTACK_INSTALL_BUN=1 ./setup
+```
+
+On Windows, automatic Bun installation runs through Git Bash (`./setup --yes`
+or `GSTACK_INSTALL_BUN=1 ./setup`); `.\setup.ps1` expects Bun to be on
+`PATH` first.
+
+**Expected result.** Setup downloads the SHA-256 verified Bun archive into
+`~/.local/share/gstack-bun/<version>/`, links it into `~/.local/bin`, and
+continues.
+
+<a id="setup-bun-declined"></a>
+### `SETUP_BUN_DECLINED: automatic Bun <version> install was declined or timed out.`
+
+**Meaning.** The interactive prompt to auto-install Bun was answered with No
+(or timed out), or `GSTACK_INSTALL_BUN=0` was set while Bun was missing or
+below the security floor.
+
+**What is kept.** Nothing was downloaded, unpacked, or changed.
+
+**Fix.** Install Bun 1.4.2 or newer manually from https://bun.sh, or re-run
+with `./setup --yes` or `GSTACK_INSTALL_BUN=1 ./setup`.
+
+**Expected result.** `bun --version` reports 1.4.2 or newer and `./setup`
+completes.
+
+<a id="setup-bun-version-invalid"></a>
+### `SETUP_BUN_VERSION_INVALID: GSTACK_BUN_INSTALL_VERSION=<version> has no verified archive ...`
+
+**Meaning.** `GSTACK_BUN_INSTALL_VERSION` requested a Bun version that is
+below the supported minimum or does not have a pinned SHA-256 checksum in
+`bin/gstack-bun-version.sh`. Setup refuses to install an unverified archive.
+
+**What is kept.** Nothing was downloaded, unpacked, or changed.
+
+**Fix.** Unset `GSTACK_BUN_INSTALL_VERSION` to use the default verified
+version, or set it to one of the verified versions printed in the error line,
+then re-run `./setup --yes`.
+
+**Expected result.** Setup selects a verified Bun version and proceeds.
+
+<a id="setup-bun-unsupported-platform"></a>
+### `SETUP_BUN_UNSUPPORTED_PLATFORM: no verified Bun <version> archive for <os> <arch>.`
+
+**Meaning.** Your OS, CPU architecture, or C library (for example Alpine musl,
+FreeBSD, or a 32-bit target) does not have a pinned checksum entry in
+`bin/gstack-bun-version.sh`. Supported auto-install targets are macOS
+(`darwin-aarch64`, `darwin-x64`, `darwin-x64-baseline`), Linux glibc
+(`linux-x64`, `linux-x64-baseline`, `linux-aarch64`), and Windows Git Bash
+(`windows-x64`, `windows-x64-baseline`).
+
+**What is kept.** Nothing was downloaded, unpacked, or changed.
+
+**Fix.** Install Bun manually for your platform from https://bun.sh so `bun`
+is on `PATH`, then re-run `./setup`.
+
+**Expected result.** `command -v bun` resolves to Bun 1.4.2 or newer and
+`./setup` uses it without auto-installing.
+
+<a id="setup-bun-missing-tool"></a>
+### `SETUP_BUN_MISSING_TOOL: required tool '<tool>' is not installed on PATH.`
+
+**Meaning.** Auto-installing Bun requires `curl` to download the release zip,
+`sha256sum` or `shasum` to verify its SHA-256 checksum, and `unzip` (or
+`powershell.exe` on Windows) to extract it. One of those tools is missing, so
+setup stopped before downloading anything.
+
+**What is kept.** Nothing was downloaded, unpacked, or changed.
+
+**Fix.** Install the named tool (for example `sudo apt-get install -y unzip`,
+`sudo zypper install -y unzip`, or `brew install unzip`), or install Bun
+manually from https://bun.sh, then re-run `./setup --yes`.
+
+**Expected result.** All preflight tools resolve on `PATH` and setup
+downloads, verifies, and links Bun.
+
+<a id="setup-bun-download-failed"></a>
+### `SETUP_BUN_DOWNLOAD_FAILED: could not download <url> (curl exit <code>).`
+
+**Meaning.** `curl` could not fetch the pinned Bun release archive from
+GitHub Releases (or `GSTACK_BUN_DOWNLOAD_BASE_URL` if configured).
+
+**What is kept.** The temporary download directory was removed; no Bun binary
+or `~/.local/bin` link was installed.
+
+**Fix.** Check network access and proxy settings for `github.com` and re-run
+`./setup --yes`, or install Bun manually from https://bun.sh and run
+`./setup`.
+
+**Expected result.** The release zip downloads cleanly and passes SHA-256
+verification.
+
+<a id="setup-bun-checksum-mismatch"></a>
+### `SETUP_BUN_CHECKSUM_MISMATCH: bun-<target>.zip SHA-256 mismatch for Bun <version> (expected <hash>, got <hash>).`
+
+**Meaning.** The downloaded archive's SHA-256 did not match the pinned hash in
+`bin/gstack-bun-version.sh`. Setup rejected the download before unpacking or
+executing anything.
+
+**What is kept.** The unverified archive and temporary directory were deleted;
+nothing was unpacked, installed, or linked.
+
+**Fix.** Re-run `./setup --yes` to retry against a clean download. If the
+mismatch repeats, inspect `SHASUMS256.txt` on the matching Bun release page
+or install Bun manually.
+
+**Expected result.** The archive hash matches the pinned SHA-256 and setup
+completes.
+
+<a id="setup-bun-extract-failed"></a>
+### `SETUP_BUN_EXTRACT_FAILED: could not unpack or verify Bun <version> ...`
+
+**Meaning.** Extracting the verified archive, checking the unpacked binary's
+`--version`, acquiring the install lock, creating the tool folder
+(`~/.local/share/gstack-bun/<version>`), or writing the `~/.local/bin` link
+failed.
+
+**What is kept.** Temporary staging files were removed and no partial binary
+was linked into `~/.local/bin`. If failure happened only while linking into
+`~/.local/bin`, the verified binary remains at
+`~/.local/share/gstack-bun/<version>` and can be removed to undo.
+
+**Fix.** Check free disk space and write permissions on `~/.local/share` and
+`~/.local/bin` (or set `GSTACK_BUN_TOOL_ROOT` and `GSTACK_BUN_BIN_DIR`),
+confirm `unzip` works, and re-run `./setup --yes`.
+
+**Expected result.** Setup unpacks, verifies, and links Bun cleanly.
+
+<a id="setup-bun-link-conflict"></a>
+### `SETUP_BUN_LINK_CONFLICT: ~/.local/bin/bun already exists and is not a gstack-bun link; left untouched.`
+
+**Meaning.** `~/.local/bin/bun` (or `bun.exe` on Windows) already exists
+and does not point into `~/.local/share/gstack-bun/`. Setup never overwrites
+a user-managed binary, a foreign symlink, or a per-directory Bun shim in
+`~/.local/bin`.
+
+**What is kept.** Your existing `~/.local/bin/bun` is untouched. The verified
+Bun archive was unpacked under `~/.local/share/gstack-bun/<version>/` (delete
+that folder to undo).
+
+**Fix.** Upgrade or remove the existing `~/.local/bin/bun`, or prepend the
+printed `~/.local/share/gstack-bun/<version>` directory to `PATH`, then
+re-run `./setup`.
+
+**Expected result.** `command -v bun` resolves to Bun 1.4.2 or newer and
+`./setup` completes.
+
+<a id="setup-bun-path-missing"></a>
+### `SETUP_BUN_PATH_MISSING: installed Bun <version> to ~/.local/share/gstack-bun/<version> and linked ~/.local/bin/bun, but ~/.local/bin is not on PATH.`
+
+**Meaning.** Setup installed and linked the verified Bun binary, but
+`~/.local/bin` is not on your shell's `PATH`. Because gstack's
+`#!/usr/bin/env -S bun` helpers and skills look up `bun` on `PATH`, setup
+does not report success and never edits shell profiles automatically.
+
+**What is kept.** The verified Bun binary stays installed at
+`~/.local/share/gstack-bun/<version>/` and linked at `~/.local/bin/bun`. To
+undo, delete those paths.
+
+**Fix.** Run the exact `export PATH=...` line printed by setup (and add it to
+your shell profile such as `~/.zshrc` or `~/.bashrc` if you want it in new
+shells), then re-run `./setup`:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+./setup
+```
+
+**Expected result.** `command -v bun` prints `~/.local/bin/bun`, fresh
+shells can run `#!/usr/bin/env -S bun` helpers, and `./setup` completes
+without re-downloading Bun.
+
+<a id="setup-bun-path-shadowed"></a>
+### `SETUP_BUN_PATH_SHADOWED: installed Bun <version> ..., but PATH still resolves bun to <other_path> (version <old>).`
+
+**Meaning.** Setup installed and linked the verified Bun binary into
+`~/.local/bin`, but an older `bun` binary appears earlier on `PATH`, so
+new shells would still run the older Bun. Setup never edits shell profiles
+automatically.
+
+**What is kept.** The verified Bun binary stays installed at
+`~/.local/share/gstack-bun/<version>/` and linked at `~/.local/bin/bun`. To
+undo, delete those paths.
+
+**Fix.** Put `~/.local/bin` ahead of the older directory on `PATH` (or
+upgrade/remove the older `bun`), then re-run `./setup`:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+./setup
+```
+
+**Expected result.** `command -v bun` resolves to `~/.local/bin/bun`
+reporting the installed version and `./setup` completes.
+
+<a id="auto-update-bun-too-old"></a>
+### `gstack auto-update: update held (bun-too-old: found Bun <version> at <path>; gstack <version> needs <floor> or newer); nothing was installed or changed. Fix now: ...`
+
+**Meaning.** Team-mode auto-update fetched a release whose setup needs a newer
+Bun than the one setup would run. It left your checkout and installed skills at
+the current revision and prints this line once per session start. (An older
+auto-updater running its first update cannot make this check.)
+
+**Fix.** `bun upgrade`; the next session start resumes the update. To update
+now: `bun upgrade && cd <gstack checkout> && git pull --ff-only && ./setup`.
+
+<a id="bun-version-unreadable"></a>
+### `bun-version-unreadable: could not read the version of Bun at <path> (bun --version printed '<output>'); gstack <version> needs <floor> or newer (BUN_VERSION_UNREADABLE)`
+
+**Meaning.** Before moving the checkout, the auto-updater and `/gstack-upgrade`
+compare the Bun that setup would run with the incoming release's security
+floor. `bun --version` printed something that is not a version (shown, with
+control characters removed), so the comparison could not run and the update was
+held: nothing was installed or changed. `/gstack-upgrade` prints the same text
+after `BUN_VERSION_UNREADABLE:`. Earlier releases read an unreadable version,
+and every version under zsh, as "not below the floor" and went ahead (#3195).
+
+**Fix.** Reinstall Bun; `bun upgrade` may not run on a broken install. In Git
+Bash or a macOS/Linux terminal:
+
+```bash
+curl -fsSL https://bun.sh/install | bash
+bun --version
+```
+
+**Expected result.** `bun --version` prints a version such as `1.4.2`, and the
+next session start (or `/gstack-upgrade`) updates.
+
+**Fixed in.** The first release after v1.91.101.0 (#3195).
+
+<a id="auto-update-incomplete"></a>
+### `gstack auto-update: setup did not finish (<reason>); installed skills may be out of date. gstack retries automatically. Fix now: cd <dir> && ./setup`
+
+**Meaning.** The pull worked but setup (or migrations) failed. gstack no longer
+says "just upgraded". It retries after 1 hour, then 6, then 24, and prints this
+line once per session start. A `(bun not found on PATH)` reason means install
+Bun first.
+
+**What is kept.** The previous install stays active.
+
+**Fix.** Run the printed command.
+
+<a id="auto-update-pull-failed"></a>
+### `gstack auto-update: git pull did not finish (exit N: ...); gstack is not updating. Fix now: ...`
+
+**Fix.** `cd <gstack checkout> && git pull --ff-only && ./setup`.
+
+<a id="setup-hook-does-not-parse"></a>
+### `gstack setup: refusing to register hooks that do not parse (Claude Code would block tool calls with them): <file>:<line>: <error>`
+
+**On Windows (Git Bash), from 1.91.31: a false positive.** If every
+TypeScript hook fails with `bun could not bundle the TypeScript entry` (the
+question-log, question-preference, auq-error-fallback and timeline-stop hooks,
+`/autoplan`'s publication hook and `/plan-ceo-review`'s mode-handoff hook),
+your hooks are fine. Git Bash handed Bun its paths as `C:/…` while the checker
+looked them up as `/c/…` (#3088, #3100); the checker on main reads both
+spellings. The same Git Bash spelling made `/gstack-upgrade` stop with
+`ERROR: <dir> is not a gstack checkout; nothing was changed.` One recovery
+covers both: update by hand, then run setup from the update.
+
+```bash
+cd ~/.claude/skills/gstack && git pull --ff-only --autostash && ./setup
+```
+
+Use your install directory if it is not `~/.claude/skills/gstack` (`./setup
+--status` prints it). Expected result: setup finishes with exit 0 and no
+refusal line, and later auto-updates go through.
+
+**Meaning, everywhere else.** Claude Code runs gstack's hook shims through
+`/bin/sh`, and a hook that does not parse exits 2, which blocks the tool call
+it guards in every session. Setup parse-checks every hook it registers and
+every hook a skill's frontmatter runs (`/autoplan`, `/careful`, `/freeze`,
+`/guard` and `/plan-ceo-review`): the shim, the gstack shell
+helpers it sources (such as `careful/bin/hook-extract.sh` and
+`bin/gstack-state-root.sh`), and the TypeScript it runs with its local imports.
+A merge conflict marker line in any of those files fails as `unresolved merge
+conflict marker`, even when the file still parses (markers inside a heredoc, a
+string or a template literal do). The TypeScript is bundled from the gstack
+checkout, so the `tsconfig.json` or `bunfig.toml` of the project you run it
+from is never read. It registers the hooks that parse, skips the ones listed,
+finishes the rest of the install, and exits non-zero. Claude Code runs hooks
+straight from `~/.claude/skills/gstack`, so a skipped hook that an earlier
+setup registered, or that a skill runs, keeps running the broken file until it
+is fixed. This is a gstack bug, or a half-applied edit or merge in your
+checkout: report the printed `<file>:<line>`.
+
+**Fix.**
+
+```bash
+git -C ~/.claude/skills/gstack status   # half-applied edits or merge conflicts?
+git -C ~/.claude/skills/gstack checkout -- <file>   # or finish the merge
+cd ~/.claude/skills/gstack && ./setup
+```
+
+**Expected result.** Setup finishes with exit 0 and no refusal line.
+
+<a id="auto-update-hook-does-not-parse"></a>
+### `gstack auto-update: update held (hook-does-not-parse: <file>:<line>: <error>); nothing was installed or changed, and your current hooks keep running. ...`
+
+**On Windows (Git Bash), from 1.91.31: a false positive.** If the held
+reason is `<hook>.ts:1: bun could not bundle the TypeScript entry`, the
+release is fine: your installed checker misread Git Bash's `C:/…` paths
+(#3088, #3100), and the auto-updater checks every release with it, so it
+holds every release until you update once by hand. Recovery (this also clears
+`/gstack-upgrade`'s `is not a gstack checkout` refusal):
+
+```bash
+cd ~/.claude/skills/gstack && git pull --ff-only --autostash && ./setup
+```
+
+Use your install directory if it is not `~/.claude/skills/gstack`. Expected
+result: setup finishes with exit 0, the next session start prints no held
+line, and later updates install on their own.
+
+**Meaning, everywhere else.** Team-mode auto-update fetched a release with a
+hook that does not parse or still holds a merge conflict marker (the same
+check setup runs). It checked the incoming revision before moving your
+checkout, so your checkout, installed skills and registered hooks stay at the
+current revision. The incoming release's own `bin/gstack-hook-check` decides,
+so a checker bug in your install cannot hold later releases; your installed
+checker decides only when the incoming one crashes, prints nothing or prints
+a report it cannot verify. gstack checks again at the next update check and
+installs the first release whose hooks parse. This is a gstack bug: report the
+printed `<file>:<line>`.
+
+**Fix.** Wait for the next release. A manual `git pull` followed by `./setup`
+cannot be checked before the pull; setup then refuses the broken hook (see the
+entry above).
+
+<a id="auto-update-hook-check-unavailable"></a>
+### `gstack auto-update: update held (hook-check-unavailable: <reason>); nothing was installed or changed, and your current hooks keep running. ... Fix now (in a terminal; Git Bash on Windows): cd '<dir>' && git fetch origin && bash bin/gstack-ff-update . '@{upstream}' && ./setup ...`
+
+**Meaning.** Neither the incoming release's hook checker nor your installed
+one gave a verified report on the incoming hooks (a crash, no output, an
+unreadable report, or no Bun to bundle the TypeScript hooks), or the incoming
+revision could not be extracted for the check (`cannot extract the incoming
+revision: <git's error>`), so the auto-updater cannot tell whether moving your
+checkout would break Claude Code tool calls. It left your checkout, skills and
+hooks at the current revision. The `<reason>` names what each checker did.
+
+**Fix.** Run the printed command. `bin/gstack-ff-update` moves the checkout
+without losing a local edit (see
+[shelved edits](#auto-update-rescued-edits)), and setup checks every hook it
+registers and says what is wrong (for example that Bun is missing).
+
+On Windows, if the reason is `git archive of the incoming revision failed`,
+your updater predates the fix for #3184: see
+[the held-install recovery](#auto-update-held-install-recovery).
+
+<a id="auto-update-held-install-recovery"></a>
+### `HELD hook-check-unavailable: git archive of the incoming revision failed` / `gstack auto-update: update held (hook-check-unavailable: git archive of the incoming revision failed) ...` / `gstack auto-update: setup did not finish (bun not found on PATH) ...` on Windows
+
+**Meaning.** From 1.91.89.0 to the release that fixed #3184, the auto-updater
+extracted each incoming release with `git archive | tar` before checking its
+hooks. Git for Windows' MSYS `tar` cannot create the `connect-chrome` symlink
+because it comes before its target in the archive, so every release was held
+(`~/.gstack/analytics/session-update.log` shows the `HELD` line), and a stale
+`setup did not finish (bun not found on PATH)` line could hide the hold. Your
+installed updater cannot deliver its own fix, and the old `/gstack-upgrade`
+can leave conflict markers when a local edit conflicts. The recovery fetches
+the new `bin/gstack-ff-update` from the new revision into a private temp
+directory and runs it. It works on a clean install, an install with local
+edits that conflict, an install that already has unmerged files, and a
+prefix-mode install: regenerable `SKILL.md` and `sections/*.md` edits are
+re-rendered by setup, and every other edit is kept in a rescue ref (the
+command prints it; see [shelved edits](#auto-update-rescued-edits)).
+
+**Fix, in Git Bash** (use your install directory if it is not
+`~/.claude/skills/gstack`):
+
+<!-- form:recovery-gitbash -->
+```bash
+cd ~/.claude/skills/gstack && git fetch origin main && d=$(mktemp -d) && git show FETCH_HEAD:bin/gstack-ff-update > "$d/gstack-ff-update" && bash "$d/gstack-ff-update" . FETCH_HEAD; s=$?; rm -rf "$d"; [ "$s" = 0 ] && ./setup
+```
+
+**Fix, in Windows PowerShell 5.1** (it runs the same script through Git's
+`bash.exe`, then `.\setup.ps1`):
+
+<!-- form:recovery-powershell -->
+```powershell
+Set-Location -LiteralPath "$HOME\.claude\skills\gstack" -ErrorAction Stop; $gb = Join-Path (git --exec-path) '..\..\..\bin\bash.exe'; & $gb -c 'set -f; IFS=; git fetch origin main && d=$(mktemp -d) && git show FETCH_HEAD:bin/gstack-ff-update > $d/gstack-ff-update && bash $d/gstack-ff-update . FETCH_HEAD; s=$?; rm -rf -- $d; exit $s'; if ($LASTEXITCODE -eq 0) { .\setup.ps1 }
+```
+
+**In Claude Code**, ask it to run the Git Bash form above.
+
+**Expected result.** The script prints `ok <old> <new>` or
+`rescued <old> <new> refs/gstack/rescue/<oid> unmerged=<0|1>`, setup
+finishes with exit 0, the next session start prints no held line, and later
+updates install on their own.
+
+**Trying an unreleased fix, and going back.** A fix branch can be tried
+before it ships; auto-update pauses while a detached revision is checked out.
+Replace `<branch>` with the branch named in the issue.
+
+<!-- form:trial-gitbash -->
+```bash
+cd ~/.claude/skills/gstack && git checkout -- 'SKILL.md' '*/SKILL.md' '*/sections/*.md' && git fetch origin <branch> && git checkout --detach FETCH_HEAD && ./setup
+```
+
+<!-- form:trial-powershell -->
+```powershell
+Set-Location -LiteralPath "$HOME\.claude\skills\gstack" -ErrorAction Stop; $gb = Join-Path (git --exec-path) '..\..\..\bin\bash.exe'; & $gb -c 'set -f; git checkout -- SKILL.md */SKILL.md */sections/*.md && git fetch origin <branch> && git checkout --detach FETCH_HEAD'; if ($LASTEXITCODE -eq 0) { .\setup.ps1 }
+```
+
+To go back to the released version (this also resumes auto-update):
+
+<!-- form:goback-gitbash -->
+```bash
+cd ~/.claude/skills/gstack && git checkout -- 'SKILL.md' '*/SKILL.md' '*/sections/*.md' && git checkout main && ./setup
+```
+
+<!-- form:goback-powershell -->
+```powershell
+Set-Location -LiteralPath "$HOME\.claude\skills\gstack" -ErrorAction Stop; $gb = Join-Path (git --exec-path) '..\..\..\bin\bash.exe'; & $gb -c 'set -f; git checkout -- SKILL.md */SKILL.md */sections/*.md && git checkout main'; if ($LASTEXITCODE -eq 0) { .\setup.ps1 }
+```
+
+<a id="auto-update-unmerged-files"></a>
+### `gstack auto-update: update held (unmerged-files: <n> unmerged file(s) in the install (first: <path>)); an earlier merge, rebase or stash pop left conflicts in the install, and an update would bury them. Fix now (...): cd '<dir>' && git fetch origin && bash bin/gstack-ff-update . '@{upstream}' && ./setup ...`
+
+**Meaning.** Your gstack checkout has unmerged files: conflict markers from a
+merge, rebase or `git stash pop` of your own, or from an auto-updater older
+than the fix for this (its `merge --autostash` left markers in place when a
+local edit conflicted). The background updater never moves a checkout with
+unmerged files, and it prints no "setup did not finish" fix while they exist,
+because setup would run over the markers.
+
+**Fix.** Run the printed command. It saves everything first, the unmerged
+files included, in a rescue ref labelled "needs manual resolution", then
+moves the checkout to the release and runs setup. Read the rescue with the
+commands under [shelved edits](#auto-update-rescued-edits). To resolve the
+conflict yourself instead, finish or abort your merge (`git -C '<dir>' merge
+--abort`, `git -C '<dir>' checkout -- <file>`); gstack retries at the next
+check.
+
+<a id="auto-update-tracked-by-project"></a>
+### `gstack auto-update: update held (tracked-by-project: ...)` / `(version-reverted: ...)` / `gstack-upgrade: tracked-by-project: ... (UPGRADE_REFUSED)` / `gstack-upgrade: version-reverted: ... (UPGRADE_REFUSED)`
+
+**Meaning.** Your gstack install sits inside another git project, and that
+project has committed gstack's files as ordinary files. Every time you switch
+branches or check out files in that project, git puts its old copies of
+gstack's files back, so VERSION and other files fall behind the install's own
+HEAD while updates seem to succeed (#1022). `version-reverted` is the same
+symptom seen from the install: its VERSION disagrees with HEAD. Neither
+`gstack-upgrade`, `/gstack-upgrade` nor the auto-updater moves the install
+until it is fixed. A project that holds gstack as a git submodule is fine.
+`version-reverted` with no enclosing project means VERSION was edited by
+hand; only the `stash push` step below applies.
+
+**Fix.** Print the exact commands with
+`bash <install>/bin/gstack-ff-update --preflight <install>`. They do three
+things: untrack the install in the project (`git rm -r --cached`), add it to
+the project's `.gitignore`, and commit both on every branch you check out
+(or vendor gstack as a submodule instead). Then
+`git -C <install> stash push` puts the install's own files back and keeps
+any edit you made in the stash, and the next update proceeds.
+
+<a id="auto-update-autostash-unrecoverable"></a>
+### `gstack auto-update: update held (autostash-unrecoverable: <reason>); your local edits are where they were and nothing was installed. Look first: git -C '<dir>' status --short. Fix now (...)` / `autostash-unrecoverable: <reason>`
+
+**Meaning.** `bin/gstack-ff-update` refused to move the checkout and changed
+nothing. The `<reason>` says why: an untracked file is where the release
+puts a tracked one (`git refused to update ...: would be overwritten`), a
+file changed while the update ran, another git command held the index lock
+(`index.lock exists`), or a rescue ref of that name already names another
+commit.
+
+**Fix.** Run the `status` command the line prints, move the listed untracked
+file out of the way (or wait for the other git command to finish), then run
+the printed `Fix now` command. Nothing needs restoring: your edits are still
+in the working tree.
+
+<a id="auto-update-rescued-edits"></a>
+### `gstack auto-update: your local edits in the install (<files>) conflicted with an update, so they were saved in refs/gstack/rescue/<oid> and the install runs the update. ...` / `rescued <old> <new> refs/gstack/rescue/<oid> unmerged=<0|1>`
+
+**Meaning.** You had edited tracked files in your gstack checkout, and the
+release changed the same lines (or you had staged changes or unmerged files).
+Instead of leaving conflict markers in the checkout Claude Code runs hooks
+from, `bin/gstack-ff-update` saved your edits as one commit,
+`refs/gstack/rescue/<oid>`, and moved the checkout to the release. The
+rescue's first parent is the revision you had, so it holds only your changes;
+its second parent holds what you had staged. Edits that did not conflict stay
+in place, and regenerable `SKILL.md` and `sections/*.md` edits (skill prefix,
+gbrain blocks) are re-rendered by setup instead of being rescued. The
+session-start line repeats once a day until you delete the ref.
+
+**Fix.** Inspect first:
+
+```bash
+git -C ~/.claude/skills/gstack show --stat 'refs/gstack/rescue/<oid>'
+```
+
+To keep your edits, export only your changes and apply them in a scratch
+checkout (never with `stash apply` in the install):
+
+```bash
+git -C ~/.claude/skills/gstack diff 'refs/gstack/rescue/<oid>^' 'refs/gstack/rescue/<oid>' > ~/gstack-local-edits.patch
+git clone https://github.com/garrytan/gstack.git ~/gstack-scratch && cd ~/gstack-scratch && git apply -3 ~/gstack-local-edits.patch
+```
+
+A rescue labelled "needs manual resolution" holds files that were already
+unmerged: their content can contain conflict markers to resolve. Delete the
+ref when you are done (this also stops the daily line):
+
+```bash
+git -C ~/.claude/skills/gstack update-ref -d 'refs/gstack/rescue/<oid>'
+```
+
+<a id="setup-runtime-root-contains-checkout"></a>
+### `gstack setup: refusing to replace <root> for <host>: this runtime directory contains the source checkout setup runs from (<checkout>), so replacing it would delete the checkout. Nothing was changed.`
+
+**Meaning.** Setup installs Codex, Factory, OpenCode, Cursor, Copilot,
+Antigravity and Gemini CLI by building a runtime root (such as `~/.cursor/skills/gstack`) and
+swapping it in for the old one, and Kiro by writing into `~/.kiro/skills/gstack`.
+Your gstack checkout lives at that root or inside it, so the swap would delete
+the checkout (#3084), and Kiro would link the checkout into itself. Setup refuses before
+writing anything. `./setup --status` and `gstack-doctor` suggest the move for
+that host instead of `./setup --host <host>`.
+
+**Fix.** Move the checkout out, then run setup from its new place. Setup
+prints the exact commands. When `~/.claude/skills/gstack` is a symlink to the
+checkout, the checkout takes the symlink's place:
+
+```bash
+rm ~/.claude/skills/gstack && mv ~/.cursor/skills/gstack ~/.claude/skills/gstack
+cd ~/.claude/skills/gstack && ./setup --host claude && ./setup --host cursor
+```
+
+Otherwise move it anywhere outside the host's skills directory:
+
+```bash
+mv ~/.cursor/skills/gstack ~/gstack && cd ~/gstack && ./setup --host cursor
+```
+
+**Expected result.** Both setups finish with exit 0, and `./setup --status`
+lists each host as `current`.
+
+<a id="host-renders-pruned"></a>
+### `pruned <dir> (<host> is not installed from this checkout): ...` / `kept <path>: not proven generated (...)` / `host-render backup: <dir> (...)`
+
+**Meaning.** A gstack checkout keeps skills only for the agents installed from
+it, listed in `.gstack-installed-hosts` in the checkout (#1694). Older installs
+rendered every agent's copy, so a global Claude install carried 632 `SKILL.md`
+files (34.7 MB) that Claude Code and Cursor-agent scan. setup removed the copy
+for an agent that is not installed from this checkout. Generated files were
+moved to the backup directory it printed; links into the checkout were removed;
+files it could not prove gstack generated (`kept ...`) were left in place.
+`prune.log` in the backup lists every path. The same prune runs once from the
+upgrade migration. Agents in the record are never pruned.
+
+**Fix.** Nothing, if you don't use that agent. To get an agent back, install
+it from this checkout, which records it and renders its skills:
+
+```bash
+./setup --host <name>
+```
+
+For an instruction-only agent you render by hand (Hermes, OpenClaw, GBrain),
+add its name to `.gstack-installed-hosts` first, then run
+`bun run gen:skill-docs --host <name>`. To restore one file, `mv` it back from
+the backup. A `kept` file is yours: move or delete it when you no longer need it.
+The backup sits in gstack's state root, which no agent scans; delete it once
+you are sure you don't need it (about 36 MB for a pre-1.91.65 Claude install).
+
+**Expected result.** The next `./setup` prints no `pruned` line, and
+`./setup --status` lists the agents you use.
+
+<a id="conductor-auq-hook-removed"></a>
+### `removed the AskUserQuestion preference hook: it breaks Conductor's native AskUserQuestion (#2207). ...`
+
+**Meaning.** In Conductor, setup no longer installs the plan-tune
+question-preference hook and removes one it added before. The other plan-tune
+hooks stay.
+
+**Fix.** To keep it anyway: `gstack-config set plan_tune_hooks yes`, then `./setup`.
+
+<a id="browse-extension-id-invalid"></a>
+### `Error: browse_extension_id '<v>' is not a Chrome extension ID ... Existing value left unchanged.`
+
+**Fix.** Copy the 32-letter ID (letters a to p) from `chrome://extensions`, then
+`gstack-config set browse_extension_id <id>`.
+
+---
+
+<a id="setup-crlf-repair"></a>
+### `warning: left <n> locally edited file(s) with CRLF line endings that gstack pins to LF`
+
+**Meaning.** Git for Windows checks out with `core.autocrlf=true`, so gstack's
+nested shell scripts (skill `bin/` helpers, the Claude hook shims,
+`scripts/app/*`) were written with CRLF until
+`.gitattributes` pinned them to LF (#3110). Git Bash runs them anyway, but a
+Linux bash reading the same checkout (a synced tree, WSL, a bind mount) fails
+with `set: pipefail: invalid option name`, and a hook that fails that way
+blocks the tool call it guards. Pulling the new rule does not fix existing
+copies, because git never rewrites a file whose content did not change. Setup
+finds those files with one `git ls-files --eol` pass and checks them out again
+as LF. It leaves a file you edited locally alone and names it in this warning.
+The same section covers `skipped the CRLF repair` (another setup held the
+install registry lock) and `the CRLF repair could not rewrite every file`.
+
+**Fix.** For edited files, stash and restore them; git writes them back with LF
+and keeps your edits:
+
+```bash
+cd ~/.claude/skills/gstack && git stash && git stash pop
+```
+
+If the repair was skipped, re-run `./setup` once the other setup finishes. If
+it failed, `git checkout -- . && ./setup` in the checkout discards local edits
+and rewrites every file. Use your install directory if it is not
+`~/.claude/skills/gstack` (`./setup --status` prints it). Expected result: the
+next `./setup` prints no CRLF warning.
+
+## Browser
+
+<a id="browse-runtime-version-skew"></a>
+### `[browse] this install's browse CLI (<root>, build <hash>) and the gstack checkout's server bundle (<checkout>, build <hash>) are from different builds, so the server was not started. ...`
+
+**Meaning.** On Windows a host runtime root (`~/.codex/skills/gstack` and the
+other env-var hosts) holds a copy of browse with no `node_modules`, so its CLI
+starts the server bundle in the gstack checkout recorded in `.source-path`.
+The checkout was rebuilt (or updated) without refreshing this runtime root, so
+the two builds differ and browse refuses rather than run a mismatched server.
+
+**Fix.** Re-run setup from the checkout named in the message; it rebuilds,
+preserves your saved packs, and refreshes every runtime root (add `--pack browser`
+if you have not installed the opt-in `browser` pack yet):
+
+```bash
+cd <checkout> && ./setup
+```
+
+<a id="browse-chain-no-flow"></a>
+### `[browse] chain: no flow to run (stdin was empty)` (or `stdin is a terminal`, `stdin could not be read (EAGAIN)`)
+
+**Meaning.** `browse chain` with no arguments runs the JSON flow piped to it.
+Nothing arrived, so it exits 1 before starting a browser. It used to exit 0 on
+Windows having run nothing.
+
+**Fix.** Pipe the flow, or pass it as an argument:
+
+```bash
+echo '[["goto","https://example.com"],["text"]]' | browse chain
+browse chain 'goto https://example.com | text'
+```
+
+<a id="browse-chromium-path-failed"></a>
+### `Chromium at GSTACK_CHROMIUM_PATH=<path> failed to launch: ...`
+
+**Meaning.** Headless browse, headed browse, `browse handoff` and make-pdf use
+`GSTACK_CHROMIUM_PATH` (NixOS, macOS 13). That binary could not start.
+
+**Fix.** Point `GSTACK_CHROMIUM_PATH` at a working Chromium, or
+`unset GSTACK_CHROMIUM_PATH` to use gstack's bundled one.
+
+<a id="browse-profile-in-use"></a>
+### `Headed Chromium profile <dir> is in use by Chromium PID <pid> (started by PID <ppid>: <name>). ...`
+
+**Meaning.** Headed browse keeps one profile per project
+(`<project>/.gstack/chromium-profile`). A live browser owns this one, and
+browse never kills it. `... is locked by PID <pid> on another host (<host>)`
+means the lock came from another machine through a synced folder.
+
+**Fix.** Close that browser, or `export CHROMIUM_PROFILE=<another dir>`. For the
+other-host case, stop it there, or remove `<dir>/SingletonLock` once you are
+sure nothing uses it.
+
+<a id="browse-profile-per-project"></a>
+### `[browse] Headed browse now keeps a profile per project ...`
+
+**Meaning.** First use copies your logins from `~/.gstack/chromium-profile`
+when no browser is using it; otherwise it starts fresh and prints how to import.
+`browse profiles` lists them, `browse profiles prune --days 30` removes idle ones.
+
+<a id="browse-blocked-address"></a>
+### `Blocked: <host> is a cloud metadata or link-local address` / `... resolves to a cloud metadata or link-local address`
+
+**Meaning.** Browse refuses 169.254.0.0/16 (including container credential
+endpoints), 100.100.100.200, fe80::/10 and fc00::/7 in every numeric spelling,
+including after a redirect or a page-driven navigation. The tab is reset to
+`about:blank` and the command fails. This cannot be overridden.
+
+<a id="browse-forbidden-origin"></a>
+### `forbidden origin` from the sidebar terminal
+
+**Meaning.** The terminal accepts only gstack's extension. A self-built or forked
+extension has a different ID. `BROWSE_EXTENSION_ID` is no longer read.
+
+**Fix.** `gstack-config set browse_extension_id <your 32-letter id>`.
+
+<a id="browse-type-selector-hint"></a>
+### `hint: "<word>" looks like a CSS selector`
+
+**Meaning.** Bare `browse type <text>` types into the focused element. The first
+word looked like a selector, so it was typed as text.
+
+**Fix.** `browse type --selector '<sel>' <text>` (put text that starts with `--`
+after `--`).
+
+<a id="browse-server-node-missing"></a>
+### `server-node.mjs not found. Run bun run build` (Windows)
+
+**Fix.** `cd <gstack checkout> && bun run build`.
+
+<a id="freeze-helpers-out-of-date"></a>
+### `[freeze] Hook helpers out of date (partial upgrade?)`
+
+**Meaning.** `check-freeze.sh` and `hook-extract.sh` come from different gstack versions.
+
+**Fix.** `cd <gstack checkout> && ./setup` (or `/unfreeze`).
+
+<a id="browse-chromium-pid-unrecorded"></a>
+### `[browse] Could not record the Chromium PID (CDP SystemInfo.getProcessInfo: <error>); browse stop cannot reap a surviving Chromium.`
+
+**Meaning.** For a headless Chromium it launched, browse reads the browser's
+process id over CDP so `browse stop` can kill a browser that outlives the
+server. That read failed or took longer than 2 seconds, so this session's
+browser is not recorded. Browsers gstack did not launch are never recorded or
+killed.
+
+**Fix.** After `browse stop`, check for a leftover browser with
+`ps aux | grep -i chrom` and end it with `kill <pid>`.
+
+<a id="browse-no-active-page"></a>
+### `No active page. Use "browse goto <url>" first.` (after the last tab was closed outside browse)
+
+**Meaning.** When every tab was closed outside browse (the headed window's tabs
+closed by hand, or a page that closed itself), earlier releases failed every
+later command this way, `status` and `stop` included, until the daemon was
+killed (#3167). Now `status` and `stop` answer without opening a tab, and any
+other command opens one new blank tab first and prints
+`[browse] warning: every tab was closed outside browse, so this command ran on a new blank tab; open your page again with: browse goto <url>`.
+
+**Fix.** `browse goto <url>` to open your page again.
+
+**Fixed in.** The first release after v1.91.101.0 (#3167).
+
+<a id="browse-tab-unrecoverable"></a>
+### ``browse: every tab was closed outside browse and a new one could not be opened, because the browser or its context is gone (<cause>); fix: run `browse restart` ... (BROWSE_TAB_UNRECOVERABLE)``
+
+**Meaning.** Every tab was closed outside browse and the browser, or its
+context, is gone too, so browse could not open a tab to run the command.
+`browse status` and `browse stop` still answer.
+
+**Fix.** `browse restart` (`$B restart` inside a gstack skill), then run the
+command again.
+
+**Fixed in.** The first release after v1.91.101.0 (#3167).
+
+<a id="browse-session-invalid"></a>
+### ``browse: the session name is not 1-64 letters, digits, dots, colons, underscores or dashes ("<name>"); fix: pick a name like agent-1 ... (BROWSE_SESSION_INVALID)``
+
+**Meaning.** `BROWSE_SESSION` or `--session` holds a name browse will not use
+as a tab owner.
+
+**Fix.** Use a short name such as `agent-1`. An empty `BROWSE_SESSION=` turns
+sessions off and uses the shared active tab.
+
+<a id="browse-session-root-only"></a>
+### ``browse: only the local root token may name a session ... (BROWSE_SESSION_ROOT_ONLY)``
+
+**Meaning.** A paired or scoped agent sent a session name. Sessions are for
+local agents that share the root token; scoped agents already get their own
+tabs.
+
+**Fix.** Run `newtab` and pass the returned `tabId` on every command.
+
+<a id="browse-session-tab-reset"></a>
+### ``browse: this session's tab was closed ... (session <name>'s tab <id> was closed; it was on <url>); fix: open the page again ... (BROWSE_SESSION_TAB_RESET)``
+
+**Meaning.** The tab this session was working in is gone: someone ran
+`closetab` on it, closed the window, or it sat idle past
+`BROWSE_SESSION_IDLE_MINUTES` (default 120). browse refuses reads instead of
+answering from a blank page.
+
+**Fix.** `browse goto <url>` in the same session opens a new tab for it, then
+`snapshot` again before using `@refs`.
+
+<a id="browse-session-limit"></a>
+### ``browse: every session slot is running a command ... (BROWSE_SESSION_LIMIT)``
+
+**Meaning.** `BROWSE_MAX_SESSIONS` sessions (default 16) are all mid-command,
+so browse could not close an idle one to open a tab for a new session.
+
+**Fix.** Retry in a moment, or raise `BROWSE_MAX_SESSIONS`.
+
+<a id="browse-device-unknown"></a>
+### ``browse: no Playwright device has that name, so nothing on the tab changed ("<name>"; nearest: ...); fix: $B device --list (BROWSE_DEVICE_UNKNOWN)``
+
+**Meaning.** `$B device <name>` matches names from Playwright's `devices`
+table, case-insensitively. The name you gave is not in it, so the tab was not
+touched. The line lists the three nearest names.
+
+**Fix.** `$B device --list` prints every name; quote names with spaces
+(`$B device "iPhone 15"`). Add `--landscape` for the rotated profile.
+
+**Fixed in.** The first release after v1.92.61.0 (#3058).
+
+<a id="browse-device-cdp-failed"></a>
+### ``browse: Chromium refused a device emulation call on this tab (<method>: <error>; the tab is partly emulated); fix: $B device off (BROWSE_DEVICE_CDP_FAILED)``
+
+**Meaning.** Phone emulation is three DevTools calls on the tab's own session
+(size, touch, user agent). One failed; the line names it and says whether the
+calls before it already changed the tab.
+
+**Fix.** `$B device off` clears all three, then try the device again. If it
+keeps failing, the tab or browser is gone: `$B restart`.
+
+**Fixed in.** The first release after v1.92.61.0 (#3058).
+
+<a id="browse-touch-no-device"></a>
+### ``browse: touch input needs a phone profile on this tab first ($B tap on this tab); fix: $B device "iPhone 15" (BROWSE_TOUCH_NO_DEVICE)``
+
+**Meaning.** `tap`, `swipe`, `pinch` and `touch` send real touch events,
+which pages only see on a touch device. The current tab has no phone profile.
+
+**Fix.** `$B device "iPhone 15"` (or any name from `$B device --list`) on
+the same tab, then repeat the touch command.
+
+**Fixed in.** The first release after v1.92.61.0 (#3058).
+
+<a id="browse-run-code-no-script"></a>
+### ``RUN_CODE_NO_SCRIPT``
+
+**Meaning.** `$B run-code` was called with no inline script, `--file`, or `-` stdin input (or stdin was empty / a TTY). Bare `$B run-code` never reads stdin implicitly so non-TTY pipes do not hang.
+
+**Fix.** Pass inline JavaScript (`$B run-code 'return page.title()'`), pipe stdin explicitly with `$B run-code -`, or pass `--file <path>`.
+
+<a id="browse-run-code-usage"></a>
+### ``RUN_CODE_USAGE``
+
+**Meaning.** An unsupported flag, out-of-range `--timeout` (must be `1000`–`120000` ms), unsafe `--out` path, or unreadable `--file` was passed to `$B run-code`.
+
+**Fix.** Pass valid flags (`--timeout 30000`, `--out /tmp/qa`, `--json`) and exactly one script input.
+
+<a id="browse-run-code-nested"></a>
+### ``RUN_CODE_NESTED``
+
+**Meaning.** `run-code` cannot be nested inside `chain`, `tab-each`, or `POST /batch` so exit codes and retry-safety semantics cannot be masked.
+
+**Fix.** Invoke `$B run-code` directly outside `chain`, `tab-each`, or `/batch`.
+
+<a id="browse-run-code-syntax"></a>
+### ``RUN_CODE_SYNTAX``
+
+**Meaning.** The script failed JavaScript compilation before execution started (`safe_to_retry: true`).
+
+**Fix.** Fix the syntax error at the reported `script:LINE:COL` and re-run.
+
+<a id="browse-run-code-script-error"></a>
+### ``RUN_CODE_SCRIPT_ERROR``
+
+**Meaning.** The script threw a runtime or Playwright locator exception after execution started (`safe_to_retry: false`).
+
+**Fix.** Inspect the overlay and visible-control diagnostics, check actual tab state with `$B snapshot -i --tab-id <N>` / `$B url --tab-id <N>`, and refine your Playwright locator before retrying.
+
+<a id="browse-run-code-timeout"></a>
+### ``RUN_CODE_TIMEOUT``
+
+**Meaning.** The run exceeded its daemon-owned wall-clock deadline (default 30s, max 120s), so the worker was fenced and terminated (`safe_to_retry: false`).
+
+**Fix.** Inspect actual tab state with `$B snapshot -i --tab-id <N>`, split the flow into shorter steps, or raise `--timeout` up to `120000` ms.
+
+<a id="browse-run-code-memory"></a>
+### ``RUN_CODE_MEMORY``
+
+**Meaning.** The worker process exceeded the fixed 512 MB RSS ceiling and was killed (`safe_to_retry: false`).
+
+**Fix.** Reduce in-memory buffers inside the script or write large payloads via `saveArtifact`.
+
+<a id="browse-run-code-busy"></a>
+### ``RUN_CODE_BUSY``
+
+**Meaning.** All 4 concurrent `run-code` worker slots are currently occupied (`safe_to_retry: true`, `Retry-After: 2`).
+
+**Fix.** Wait 2 seconds and retry up to 3 times, or fall back to discrete `$B` verbs.
+
+<a id="browse-run-code-tab-busy"></a>
+### ``RUN_CODE_TAB_BUSY``
+
+**Meaning.** The target tab already holds an active `run-code` lease (`safe_to_retry: true`, `Retry-After: 2`).
+
+**Fix.** Wait 2 seconds for the in-flight run to finish or target another tab with `--tab-id <N>`.
+
+<a id="browse-run-code-tab-not-found"></a>
+### ``RUN_CODE_TAB_NOT_FOUND``
+
+**Meaning.** The explicit `--tab-id` does not exist; `run-code` refuses instead of silently falling back to another tab.
+
+**Fix.** Run `$B tabs` to list open tabs and pass an existing `--tab-id <N>`.
+
+<a id="browse-run-code-tab-closed"></a>
+### ``RUN_CODE_TAB_CLOSED``
+
+**Meaning.** The target tab was closed while `run-code` was executing (`safe_to_retry: false`).
+
+**Fix.** Open a new tab with `$B newtab <url>` and verify whether side effects occurred before retrying.
+
+<a id="browse-run-code-tab-quarantined"></a>
+### ``RUN_CODE_TAB_QUARANTINED``
+
+**Meaning.** The tab failed its post-termination responsiveness check and was quarantined to protect subsequent commands.
+
+**Fix.** Close and recreate the tab with `$B closetab <N> && $B newtab <url>`.
+
+<a id="browse-run-code-denied"></a>
+### ``RUN_CODE_DENIED``
+
+**Meaning.** `$B run-code` is restricted in v1 to local root headless sessions on authorized origins (denied over `--tunnel`, paired tokens, `$B skill run` tokens, watch mode, or disallowed cookie-import origins).
+
+**Fix.** Use discrete `$B` verbs (`$B snapshot -i`) for scoped/tunnel callers, or run from an authorized local root headless session.
+
+<a id="browse-run-code-headed-unsupported"></a>
+### ``RUN_CODE_HEADED_UNSUPPORTED``
+
+**Meaning.** `$B run-code` is disabled on headed user browser profiles in v1.
+
+**Fix.** Use discrete `$B` verbs in headed mode or run against a headless local daemon.
+
+<a id="browse-run-code-windows-unsupported"></a>
+### ``RUN_CODE_WINDOWS_UNSUPPORTED``
+
+**Meaning.** `$B run-code` worker execution is not supported on Windows in v1 (minimal support tier).
+
+**Fix.** Use discrete `$B` verbs (`$B goto`, `$B snapshot -i`, `$B click`, `$B fill`) on Windows.
+
+<a id="browse-run-code-content-blocked"></a>
+### ``RUN_CODE_CONTENT_BLOCKED``
+
+**Meaning.** Content security filters blocked the serialized output after the script already ran (`safe_to_retry: false`).
+
+**Fix.** Verify actual tab state with `$B snapshot -i --tab-id <N>` / `$B url --tab-id <N>` and do not blindly replay mutations.
+
+<a id="browse-run-code-artifact-limit"></a>
+### ``RUN_CODE_ARTIFACT_LIMIT``
+
+**Meaning.** Saved artifacts or bridged downloads exceeded the 20-file / 50 MB ceiling or failed while copying to `--out`.
+
+**Fix.** Reconcile the confirmed saved paths listed in the error and keep artifacts within 20 files and 50 MB per run.
+
+<a id="browse-run-code-worker-failed"></a>
+### ``RUN_CODE_WORKER_FAILED``
+
+**Meaning.** The worker process failed to spawn, failed to attach over scoped CDP, or crashed unexpectedly. A sanitized trace is written under `$GSTACK_STATE_ROOT/browse/run-code/`.
+
+**Fix.** Inspect the printed trace file, check `$B status`, and verify Bun/Playwright setup with `./setup`.
+
+<a id="browse-run-code-ipc-backpressure"></a>
+### ``RUN_CODE_IPC_BACKPRESSURE``
+
+**Meaning.** Worker IPC exceeded the 16 MB inbound frame or 32 MB outbound queue limit and the worker was killed (`safe_to_retry: false`).
+
+**Fix.** Verify tab state, reduce high-frequency DOM/network output, and split the flow.
+
+<a id="browse-run-code-outcome-unknown"></a>
+### ``RUN_CODE_OUTCOME_UNKNOWN``
+
+**Meaning.** The CLI lost its transport reply after dispatching `run-code` (socket close, `fetch failed`, timeout, or post-send 401), so the request was NOT replayed (`safe_to_retry: false`). A local trace is saved under `$GSTACK_STATE_ROOT/browse/run-code/`.
+
+**Fix.** Verify actual state with `$B snapshot -i --tab-id <N>` / `$B url --tab-id <N>`, inspect the trace file, and retry at most once only after proving no effect.
+
+---
+
+## Windows
+
+<a id="windows-smart-app-control"></a>
+### `Windows blocked compiled gstack binaries at launch (Smart App Control or another application-control policy, #2595)` / `bash: .../browse.exe: Permission denied`
+
+**Meaning.** Known issue (#2595, #2124). gstack compiles five binaries on your
+machine with Bun: `browse`, `find-browse`, `design`, `pdf` and
+`gstack-global-discover`. They are unsigned, and a binary built on one machine
+never earns the reputation Smart App Control accepts instead of a signature, so
+Windows 11 with Smart App Control on refuses to start them. Git Bash reports
+that as `Permission denied`, which looks like a file-permission problem but is
+code integrity (PowerShell says `An Application Control policy has blocked this
+file`). setup now runs each binary's `--version` and names the blocked ones and
+the skills that need them: the gstack browser fallback (`/browse`, `/qa`,
+`/qa-only`, `/design-review`, `/canary`, `/benchmark`, `/pair-agent`,
+`/scrape`, `/make-pdf`), the design binary (`/design-consultation`,
+`/design-shotgun`, `/design-html`, `/plan-design-review`) and `/retro global`.
+Every other skill works. `gstack-doctor` shows the same state in its
+`browse bundle` and `binaries` rows. The exact Windows error text has not been
+verified on a Smart App Control machine; setup prints the raw first line beside
+its classification.
+
+**Fix.** There is no per-file allowlist for Smart App Control. Today's options:
+
+- Run gstack inside WSL (`wsl --install`, then install gstack in the Linux
+  distro). WSL runs gstack's Linux build, which Smart App Control does not check.
+- Or turn Smart App Control off in Windows Security > App & browser control >
+  Smart App Control settings. On Windows 11 with the April 2026 update you can
+  turn it back on later without reinstalling Windows; on older builds turning it
+  off is permanent. gstack's binaries stay blocked whenever it is on.
+
+Signed release binaries are the real fix and are tracked in `TODOS.md`. After
+Windows allows the binaries, re-run `./setup`; the message goes away.
+
+**Expected result.** setup prints no "Windows blocked" line, and
+`gstack-doctor` shows `ok` for `browse bundle` and `binaries`.
+
+<a id="setup-ps1-unexpected-eof"></a>
+### `setup: -c: line 1: unexpected EOF while looking for matching '"'` / `setup: -c: line 2: syntax error: unexpected end of file` from `.\setup.ps1`
+
+**Meaning.** Windows PowerShell 5.1 (`powershell.exe`, the default PowerShell
+on Windows) passes arguments to native programs the legacy way and strips
+the double quotes inside them. Until the release that fixed #3130,
+`setup.ps1` handed Git Bash a `bash -c` script with double quotes in it, so
+bash read a broken script and nothing was installed. PowerShell 7.3 and newer
+were not affected.
+
+**Fix.** Update gstack (in Git Bash: `cd ~/.claude/skills/gstack && git pull
+--ff-only`), then run `.\setup.ps1` again: its script no longer holds a
+double quote. Until then, run `./setup` from Git Bash, or `.\setup.ps1` from
+PowerShell 7 (`pwsh`).
+
+<a id="setup-ps1-empty-argument"></a>
+### `setup.ps1: argument N is empty; setup takes no empty arguments. Nothing was installed or changed. (SETUP_PS1_EMPTY_ARGUMENT; ...)`
+
+**Meaning.** One of the arguments you gave `.\setup.ps1` is an empty string
+(for example `''` or an unset variable such as `$hostName`). setup takes no
+empty arguments, and the way `setup.ps1` hands arguments to Git Bash under
+Windows PowerShell 5.1 cannot carry one, so it refuses before running
+anything.
+
+**Fix.** Drop the empty argument, or give it a value:
+
+```powershell
+.\setup.ps1 --host codex
+```
+
+---
+
+<a id="setup-deps-migrate-failed"></a>
+### `gstack: WARN kept the full dependency install (SETUP_DEPS_MIGRATE_FAILED; ...): <cause>`
+
+**Meaning.** Your install was made before v1.91.231.0, so it still carries the
+test and eval packages (about 520 MB, mostly the Claude Agent SDK). setup moved
+`node_modules` aside to install production dependencies only, that install
+failed, and setup put the full `node_modules` back. Nothing was removed, and
+gstack keeps working on the full install.
+
+**Fix.** Fix the cause the warning names (no network, a proxy, a full disk),
+then run `./setup` again. Developing gstack in this checkout? Mark it, and
+setup keeps the dev packages from then on:
+
+```bash
+git config gstack.contributor true
+```
+
+---
+
+<a id="chromium-install-exit-127"></a>
+### `Chromium bootstrap: chromium-install — <bun> x playwright install chromium exited 127 (command not found); install Bun from bun.sh (winget Bun ships no bunx), or skip with ./setup --no-browser (Git Bash) or .\setup.ps1 --no-browser (PowerShell)`
+
+**Meaning.** setup (or `bin/gstack-browser-ensure`, as `BROWSER_UNAVAILABLE
+<bun> x playwright install chromium exited 127 (command not found)`) could
+not run the Playwright installer: the shell found no command to run. Until
+the release that fixed #3131, setup called `bunx`, which a Bun installed with
+winget does not ship, and reported the failure as `exited 127 (offline,
+proxy, or blocked download?)`. It now runs `bun x` through the Bun it
+resolved, so exit 127 means that Bun itself, or a command it starts, is
+missing. Skills that do not need a browser are installed either way.
+
+**Fix.** Install Bun from https://bun.sh (it ships `bun` and `bunx`), then
+run setup again. To install without the browser for now, in Git Bash:
+
+```bash
+./setup --no-browser
+```
+
+or in Windows PowerShell:
+
+```powershell
+.\setup.ps1 --no-browser
+```
+
+---
+
+<a id="bash-unavailable"></a>
+### `gstack: no Git Bash found to run gstack's bash scripts on Windows (tried ...); fix: ... (BASH_UNAVAILABLE)`
+
+**Meaning.** Windows cannot run a shebang script, so gstack hands its bash
+scripts (`gstack-wtree`, `gstack-slug`, the hooks' bins, `bash -c` commands in
+regen and pregate selection manifests) to Git Bash. It looks in this order and
+the message lists every candidate it tried with the reason it was rejected:
+
+1. `GSTACK_GIT_BASH` (or the older name `GSTACK_BASH`; when both are set and
+   differ, `GSTACK_GIT_BASH` wins and a one-line warning says so). A value
+   that does not exist is refused, not skipped.
+2. bash next to `git --exec-path` (finds scoop, per-user and portable Git).
+3. `C:\Program Files\Git`, `C:\Program Files (x86)\Git`,
+   `%LOCALAPPDATA%\Programs\Git` and scoop's `git\current`.
+4. A `bash` on PATH, only when `uname -s` reports MSYS or MINGW. WSL's
+   `bash.exe` in `System32` or `WindowsApps` is never used: it reads
+   `C:\...` paths as Linux paths. A PATH bash that is neither (Cygwin, for
+   example) is no longer used either.
+
+Before #3197 these commands spawned the scripts directly, so `gstack-restamp`
+refused with `cannot fingerprint the working tree ()` and `gstack-gate-diff`
+and `gstack-evidence` silently dropped the fingerprint.
+
+**Fix.** Install Git for Windows (`winget install --id Git.Git -e` in
+PowerShell), or point gstack at your bash.exe for good. An `export` in Git Bash
+reaches only that shell, so set it where Claude Code reads it:
+
+- Windows PowerShell 5.1 or PowerShell 7, then restart Claude Code:
+
+  ```powershell
+  [Environment]::SetEnvironmentVariable('GSTACK_GIT_BASH', 'C:\Program Files\Git\bin\bash.exe', 'User')
+  ```
+
+- Or the `env` block of `~/.claude/settings.json`:
+
+  ```json
+  { "env": { "GSTACK_GIT_BASH": "C:/Program Files/Git/bin/bash.exe" } }
+  ```
+
+The hooks cache the bash they found in `<state root>/cache/windows-bash.json`
+(keyed by `git.exe`'s path and modification time, rechecked before use); the
+override is never cached.
+
+**Expected result.** `gstack-restamp --dry-run` prints its diff and
+`gstack-gate-diff` records a candidate ending in a tree id instead of
+`+nowtree`.
+
+<a id="gate-error-no-base"></a>
+### `GATE_ERROR=no_base`
+
+**Meaning.** `gstack-gate-diff` could not resolve the base it diffs against
+(`GATE_ERROR=no_base ref=<ref> fix=<git command>` is its only stdout line,
+exit 2). The ref is not a commit in this checkout: a shallow clone (CI's
+default `fetch-depth: 1`), a remote branch never fetched
+(`origin/main` with no `refs/remotes/origin/main`), or a `--commit` whose
+first parent is missing from a shallow history. The tool never guesses a
+base, because an empty diff against a wrong or absent base would read as "no
+gate edits" and pass review. `gstack-diff-scope` prints `SCOPE_ERROR=no_base`
+(all flags false, exit 2) for the same cause, and also when no base was given
+and none resolves because `origin/HEAD` names the checked-out branch (or its
+upstream, or HEAD's own commit) and no PR base, live remote HEAD, `origin/main`
+or `origin/master` resolves (its comment line says so).
+
+**Fix.** Run the command the line prints. It is built for this checkout:
+`git fetch origin +<branch>:refs/remotes/origin/<branch>` for an unfetched
+branch, `git fetch --unshallow origin <refspec>` or
+`git fetch --deepen=50 origin` when the clone is shallow. In a workflow, check
+out with `fetch-depth: 0` (or fetch the base explicitly) before the step that
+runs `gstack-gate-diff` or `gstack-diff-scope`.
+
+**Expected result.** `gstack-gate-diff <base>` prints `GATE_SUMMARY:` and
+`gstack-diff-scope` prints its `SCOPE_*` flags without an error line.
+
+---
+
+## Codex and other env-var hosts
+
+<a id="gstack-no-install-found"></a>
+### `gstack: no install found (tried <path>). Fix: ./setup --host <host> from your gstack checkout; ./setup --status shows it.`
+
+**Meaning.** On Codex, Factory, OpenCode, Cursor, Copilot and Kiro every bash
+block finds gstack on its own: an exported `GSTACK_ROOT` (with `bin/` and
+`lib/`), then a repo-local install, then the host's global install
+(`$CODEX_HOME/skills/gstack` on Codex). None existed. A skill installed for one
+folder (Hermes, or the Codex install `./setup` writes) is the exception for its
+first block: that block runs the folder's own `bin/gstack-skill-start` and
+ignores an exported `GSTACK_ROOT`. When the folder is missing, the block prints
+this line and its start command then fails.
+
+**Fix.**
+
+```bash
+cd <gstack checkout> && ./setup --host codex   # or your host
+./setup --status
+```
+
+**Expected result.** `./setup --status` lists the install and says the router is
+a real file and its section links resolve.
+
+<a id="setup-status-router-symlink"></a>
+### `router is a symlink, which Codex skips` / `section links: N of M broken (first: ...)`
+
+**Meaning.** `./setup --status` checks each registered install. Codex ignores a
+symlinked SKILL.md, and a broken section link means a carved skill cannot load
+its next step.
+
+**Fix.** `cd <source> && ./setup --host <host>` (the command is printed).
+
+<a id="setup-skill-copy-saved"></a>
+### `saved your edited <path> to <backup> (setup rewrites gstack's SKILL.md copies on every run)`
+
+**Meaning.** Installed router and nested SKILL.md files are now real copies,
+rewritten by every setup. Your hand edit was saved first.
+
+**What is kept.** Your edit, at `<backup>`. Move the customization into your own skill.
+
+<a id="setup-skill-copy-backup-failed"></a>
+### `error: could not back up an edited SKILL.md copy under <root>; the previous runtime root is unchanged`
+
+**Fix.** Fix permissions on `<state root>/backups`, then `./setup --host <host>`.
+
+<a id="upgrade-not-a-checkout"></a>
+### `ERROR: <dir> is not a gstack checkout; nothing was changed. Re-run Step 2.` / `INSTALL_DIR is not set: re-run Step 2 ...`
+
+**Meaning.** /gstack-upgrade now checks, before any git command, that it is
+inside gstack's own checkout. A block ran without the path Step 2 printed, so it
+stopped instead of touching your project.
+
+**Fix.** Run Step 2 again and prefix the block with `INSTALL_DIR=<printed path>`.
+On Windows (Git Bash) with `INSTALL_DIR` set correctly, older /gstack-upgrade
+text compared two spellings of the same path and refused anyway; recover with
+`cd <install dir> && git pull --ff-only --autostash && ./setup` (see
+[the hook false positive](#setup-hook-does-not-parse)).
+
+<a id="skill-over-size-limit"></a>
+### `<host>/<skill>/SKILL.md is <bytes> bytes, over the 160,000-byte limit. Fix: carve sections with usesLazySections() for this skill.`
+
+**Meaning.** For contributors: hosts read at most 160,000 bytes of one SKILL.md.
+`bun run gen:skill-docs` fails in the repo and warns under `--install-root`.
+
 ---
 
 ## Model policy
 
-The [model-policy guide](model-policy.md) explains the two tiers, all six
+The [model-policy guide](model-policy.md) explains the two tiers, all seven
 settings, precedence and the read-only inspection command. A resolved selection
 is not proof that the requested provider or model can run.
 
@@ -67,6 +1935,12 @@ command explains the winning source. No outside model call ran on this error.
 custom endpoint or partner platform. A public API catalog identifier is not
 necessarily a valid deployment identifier there. Malformed native provider
 configuration also prevents gstack from assuming the public endpoint.
+
+A custom Codex provider whose `config.toml` `model` is exactly the selected
+tier's catalog ID is used as is. The refusal prints
+`CODEX_MODEL_POLICY: custom_provider_requires_model` when `config.toml` names
+no model, and `CODEX_MODEL_POLICY: custom_provider_model_not_tier` when it names
+a different one.
 
 **Fix.** Supply a compatible model for that request, set the provider's gstack
 environment override or tier-model setting, or choose
@@ -146,9 +2020,11 @@ record. Another successful fetch alone cannot certify corrupted history.
 
 Outside reviews send your diff, plan or question to a second AI provider. Their
 verdict comes from `lib/outside-review-result.ts`, which prints
-`VERDICT: clean|findings|unverified|unavailable`. A `findings` verdict with a
+`VERDICT: clean|findings|unverified|unavailable`. When given an events file, it
+also prints `OUTSIDE_USAGE:` with the token counters Codex reported, or
+`OUTSIDE_USAGE: unknown` when it reported none. A `findings` verdict with a
 P0 or P1 finding blocks exactly like a native P0/P1. `unverified` and
-`unavailable` are missing coverage: /ship and /review continue, show the gap in
+`unavailable` are missing coverage: /gstack-ship and /review continue, show the gap in
 the readiness dashboard and the PR body, and never count it as a pass.
 
 <a id="outside-review-verdict"></a>
@@ -160,7 +2036,11 @@ the readiness dashboard and the PR body, and never count it as a pass.
   cell `| P1 |`. P0 and P1 block; P2 and P3 are advisory. A P0-P3 token in that
   label position that none of these forms reads (`## P1/P2 findings`) makes the
   review [`unverified`](#outside-review-unparsed-severity), never `clean`. Code
-  fences and inline code are quotes, not labels.
+  fences and inline code are quotes, not labels. A fence that never closes
+  still hides its text from the evidence for `clean`, but after its opening
+  line a P0 or P1 label (or a Critical or High word) and a last
+  `Verdict: not ready` still block, and an unreadable label still makes the
+  review `unverified`.
 - **Severity words in label position.** `Severity: High`, `Priority: low`, a
   line that starts with `High:`, `High —`, `[High]` or `**High**` (after an
   optional heading, bullet or number), a bold `**High**` anywhere, or a table
@@ -170,19 +2050,57 @@ the readiness dashboard and the PR body, and never count it as a pass.
   findings.
 - **Every review gate.** These rules apply to every gate that summarises a
   review, including the `execution` gate behind `/codex` consult and challenge.
-  A reply whose last `Verdict:` line says `not ready` but carries no readable
-  severity prints `FINDINGS: unspecified` and exits 3 like a blocking finding.
-- **No findings.** A review with no tag and no label is `clean` only when it
-  says so explicitly (`NO_FINDINGS`, "no issues", "did not find any bugs").
-  Otherwise it is `unverified` (see below), never `clean`. A `/codex` consult
-  answer with no severity labels at all is not a review summary and stays
-  `clean`.
+  A reply whose last `Verdict:` line says `not ready` is `findings` and exits
+  3 even when readable advisory severities (P2 or P3) were parsed; `FINDINGS:`
+  names the highest one. A not-ready reply with no readable severity still
+  prints `FINDINGS: unspecified` and exits 3. A last `Verdict:` line that is
+  not an approval (`ready`, `LGTM`, `approve`, `ship it`, `pass`, `clean`,
+  `good to go`, or exactly `NO_FINDINGS`), such as `Can't verify`, `blocked`,
+  `revise` or an empty one, or an approval that says something was excluded,
+  blocked, skipped, not run, not executed or could not be verified (or "not
+  yet", or holds a `?` such as `Ready? No`), is
+  [`unverified`](#outside-review-unverified-verdict), never `clean`. Inline
+  code in the verdict is blanked like any other quote, so write the verdict as
+  plain text: `Verdict: \`ready\`` is unverified. Only a line that starts
+  with `Verdict:` (after optional bold, a heading mark or a bullet) is read; a
+  verdict under a bare `Verdict` heading, after `>`, or as `Overall verdict`
+  is not.
+- **Numbered findings.** In a reply with a `Verdict:` line, every numbered item
+  at the start of a line (`1. x`, `1. **Nonblocking — x**`) is a finding,
+  unless the reply ends with `VERDICT: CLEAN`. When one has no readable
+  severity, `FINDINGS:` prints `unspecified` instead of `none` (here and in
+  `gstack-outside-voice run`); the verdict still comes from the rules above.
+- **The verdict line.** The review and structured gates read `clean` only
+  from the reviewer's last line, exactly `VERDICT: CLEAN` or
+  `VERDICT: FINDINGS`, alone on the reply's last non-empty line and outside a
+  code fence (bold, inline code or a list marker around the whole line is
+  fine). A closing `VERDICT: NOT_REVIEWED` line (case-insensitive) always marks
+  the run [`unavailable`](#outside-review-not-reviewed) regardless of the
+  explanation language. Every outside-review prompt asks for the closing verdict
+  line, and `gstack-outside-voice` appends an `OUTPUT CONTRACT` including
+  `VERDICT: NOT_REVIEWED` on `review` and `structured` runs for `codex-cli`
+  and `api`. Prose is never evidence for
+  `clean`: a reply without that line is
+  [`unverified`](#outside-review-missing-verdict) however plainly it says it
+  found nothing ("No issues found in the diff."), because each prose rule
+  gstack tried let some reply that named a problem pass. A P0 or P1 finding (or
+  a Critical or High label) or a last `Verdict: not ready` still makes the
+  review `findings` whatever the line says, and an earlier
+  `VERDICT: FINDINGS` line makes a closing `VERDICT: CLEAN`
+  [`unverified`](#outside-review-unverified-verdict). With only P2 or P3
+  findings the review passes under either value and `FINDINGS:` names the
+  highest one. `VERDICT: FINDINGS` with no readable severity is
+  [`unverified`](#outside-review-unverified), and under `VERDICT: CLEAN`
+  numbered items are not counted as findings. The `spec` gate reads its
+  `SCORE:` and `AMBIGUITIES:` lines instead, and a `/codex` consult or
+  challenge answer is checked only for whether it ran.
 - **Design proposals** (the design-direction voices in /design-consultation
   and /office-hours) are read with the `proposal` gate: a completed proposal
   needs only its `Recommendation: ... because ...` line.
 
 Outside-review prompts ask the reviewer to label each finding Critical, High,
-Medium or Low, so most reviews land on `findings` or `clean`.
+Medium or Low (or P0-P3) and to end with the verdict line, so most reviews
+land on `findings` or `clean`.
 
 <a id="sourced-helper-location"></a>
 ### `gstack: cannot load gstack-codex-probe` / `gstack: cannot locate <helper> (shell: ...)` / `CODEX_MODE: helper_unavailable`
@@ -300,27 +2218,107 @@ network.
 
 **Expected result.** `OUTSIDE_STATUS: completed`.
 
+<a id="outside-review-not-reviewed"></a>
+### `... outside review unavailable: the reviewer reported that it could not complete the review (VERDICT: NOT_REVIEWED)`
+
+**Meaning.** The reviewer ended with `VERDICT: NOT_REVIEWED` because it could
+not inspect the diff or complete the review. gstack treats this token as
+`unavailable` regardless of the language of the explanation above it, never as
+`clean` or `findings`.
+
+**What is kept.** The full explanation is shown above; it is not counted as
+review coverage.
+
+**Fix.** Read the reviewer explanation above, repair the environment or input it
+names, then re-run the review.
+
+**Expected result.** `OUTSIDE_STATUS: completed` with `VERDICT: CLEAN` or
+`VERDICT: FINDINGS`.
+
+<a id="outside-review-cyber-policy"></a>
+### `... outside review unavailable: OpenAI declined the review under its cyber-security policy (cyber_policy) (...)`
+
+**Meaning.** OpenAI flagged the review brief as possible cybersecurity risk
+and refused it (Capy relays it as `OpenAI key declined the request:
+cyber_policy: ...`). It is not an auth, quota or model problem, and sending the
+same brief to another OpenAI model gets the same answer: GPT-6.1 Sol and GPT-6
+Astra both refused the same two briefs in the 2026-11-13 test.
+
+**Fix.** Rerun the review once on GPT-6 Astra with the brief reworded as a
+read-only correctness review (no attacker role-play, no exploit code or
+reproductions; each defect as file:line, the condition under which the code
+returns the wrong answer, and the smallest fix), or on Gemini 4 Carbon with the
+brief unchanged. Capy's /gstack-ship does both by itself: the pass prints
+`RETRY: reader=outside-voice/astra-read-only ...`, then
+`RETRY: reader=outside-voice/gemini-4-carbon ...` if Astra refuses too. A
+retry whose model family is already the lane's or the native reviewer's (an
+OpenAI or Google lane, say) is skipped, because Step 11 refuses an outside
+voice of either family. Other
+hosts' outside voices (the Codex CLI, the api runner) only report this reason;
+rerun them by hand. When every attempt is refused, `RETRY: exhausted` and the
+Step 11 record's `outside_note` say the second-family read is missing: the
+native review still runs and the PR body lists the gap as missing coverage,
+never as a pass.
+
+**Expected result.** `OUTSIDE_RECORD: ... "outside_status":"completed","outside_note":"second-family read by ..."`.
+
+<a id="outside-review-truncated"></a>
+### `... outside review unavailable: the reviewer hit its output token limit and the response is cut off (...)`
+
+**Meaning.** The api runner's provider stopped at the output token limit
+(Anthropic `stop_reason: max_tokens`, OpenAI `finish_reason: length`), so the
+review ends mid-sentence and its findings may be missing.
+
+**Fix.** Re-run with a larger `--max-tokens` (`gstack-outside-voice run` or
+`gstack-autoplan run`), or shorten the prompt. `gstack-autoplan run` sends a
+default of 16384 to both providers, and OpenAI counts reasoning tokens toward
+it; `gstack-outside-voice run` sends that default to Anthropic only.
+
+**Expected result.** `OUTSIDE_STATUS: completed`.
+
 <a id="outside-review-missing-markers"></a>
 ### `... outside review unavailable: the response lacks the markers this gate requires (...)`
 
 **Meaning.** The answer did not contain what the gate checks: a
-`Recommendation: ... because ...` line, a `SCORE:`/`AMBIGUITIES:` pair, or
-severity tags.
+`Recommendation:` line that pairs an action with a reason (or a
+`## Recommendation` heading whose next non-blank line does), a
+`SCORE:`/`AMBIGUITIES:` pair, autoplan's `INPUT: <phase> <sha256>` line and
+`gstack-findings` fence, or severity tags. `gstack-outside-voice run` judges a
+prompt that carries autoplan's RESULT FORMAT by that format (`--gate autoplan`),
+so an autoplan second-model review that reports `missing review completion
+recommendation` came from a gstack older than that fix: read its result file
+before re-running it.
 
 **Fix.** Re-run the review.
 
 **Expected result.** `OUTSIDE_STATUS: completed`.
 
+<a id="outside-review-missing-verdict"></a>
+### `... outside review: ran, verdict unverified (the review does not end with the required VERDICT line)`
+
+**Meaning.** The reviewer finished, but its last line is not
+`VERDICT: CLEAN`, `VERDICT: FINDINGS`, or `VERDICT: NOT_REVIEWED`. gstack reads a pass only from that
+line, never from prose such as "No issues found", so the review is
+`unverified` ([how the verdict is read](#outside-review-verdict)). Replies
+from skills rendered before the line existed land here too.
+
+**What is kept.** The full answer is shown above, and any P0 or P1 finding in it
+still blocks.
+
+**Fix.** Read the output above and decide; it is not a pass, and /gstack-ship and
+/review list it as missing coverage. Re-run the review from current skills
+(`./setup` re-renders them), whose prompts ask for the line.
+
 <a id="outside-review-unverified"></a>
 ### `... outside review: ran, verdict unverified (...)` / `OUTSIDE_STATUS: unverified` / `GATE: UNVERIFIED`
 
-**Meaning.** The review completed but had no severity tag or label and gave
-no explicit no-findings conclusion, so no pass or fail can be read from it
-([how the verdict is read](#outside-review-verdict)).
+**Meaning.** The review reports findings, or ends with `VERDICT: FINDINGS`, but
+no finding carries a readable severity tag or label, so no pass or fail can be
+read from it ([how the verdict is read](#outside-review-verdict)).
 
 **What is kept.** The full answer is shown above.
 
-**Fix.** Read the output above and decide. It is not a pass, and /ship and
+**Fix.** Read the output above and decide. It is not a pass, and /gstack-ship and
 /review list it as missing coverage.
 
 <a id="outside-review-unparsed-severity"></a>
@@ -349,6 +2347,33 @@ bun lib/outside-review-result.ts --verdict execution reply.md
 
 **Expected result.** `VERDICT: findings` or `VERDICT: clean` with a P0-P3
 `FINDINGS:` value, and no `UNPARSED:` line.
+
+<a id="outside-review-unverified-verdict"></a>
+### `... outside review: ran, verdict unverified (the reviewer's own verdict does not say the change is ready (Verdict: ...))` / `REASON: unverified_verdict`
+
+**Meaning.** The reply's last `Verdict:` line is neither an approval nor
+`not ready`, for example `Verdict: Can't verify (one changed file excluded
+...)`, or it approves but also says something was excluded, blocked, skipped,
+not run or could not be verified, or asks a question. The
+reviewer did not say the review finished and found the change ready, so gstack
+does not count it as `clean`. The quoted verdict is in parentheses. Besides
+the approvals, only the exact `NO_FINDINGS` token counts as a clean verdict.
+
+A `/codex` consult or challenge answer whose verdict picks an option
+(`Verdict: go with B`, `Verdict: Proceed with the plan`) is `unverified` on
+purpose: a consult is advice, not a pass/fail review, so there is no pass to
+report. Read the answer itself; an answer with no verdict line stays `clean`.
+
+**What is kept.** The full reply is shown above.
+
+**Fix.** Read the verdict and the reply, and decide; it is not a pass. Fix
+what the verdict names (a file left out of the review, a suite that could not
+run), then re-run the review. To re-check a saved reply, run
+`bun lib/outside-review-result.ts --verdict execution reply.md` from your
+gstack checkout.
+
+**Expected result.** `VERDICT: clean` or `VERDICT: findings` with a last
+verdict that approves the change or says `not ready`.
 
 <a id="codex-model-unusable"></a>
 ### `CODEX_MODE: model_unusable` / `MODEL_UNUSABLE`
@@ -410,6 +2435,24 @@ for the account or API key on the provider's dashboard.
 
 **Expected result.** `CODEX_MODE: ready`, and the review completes.
 
+<a id="outside-review-budget-exhausted"></a>
+### `unavailable: the provider refused the review with HTTP 402 (payment required) or a Claude Code usage limit`
+
+**Meaning.** The second-model review (Codex, or Claude Code from a Codex
+session) reached its provider, and the provider refused the call with HTTP 402
+Payment Required, or Claude Code stopped on its usage limit. The money behind the key is used up: a metering proxy or
+gateway in front of the provider hit its allowance, or the account ran out of
+credits or quota. The login worked, so this is not an authentication failure,
+even when the provider's message mentions the API key. gstack reports outside
+coverage as unavailable, never as a pass.
+
+**Fix.** Check the allowance on the proxy or gateway that sits in front of the
+provider (its dashboard or its admin), or the account's quota and credits on
+the provider's billing page. Raise it or wait for it to reset, then re-run the
+review. Signing in again (`codex login`, `claude auth login`) does not help.
+
+**Expected result.** The review completes with `OUTSIDE_STATUS: completed`.
+
 <a id="codex-mode-unverified"></a>
 ### `CODEX_MODE: unverified` / `MODEL_PROBE_INCONCLUSIVE`
 
@@ -433,6 +2476,24 @@ codex login
 ```
 
 or export the variable your provider's `env_key` names.
+
+**Expected result.** `CODEX_MODE: ready`.
+
+<a id="codex-mode-offline"></a>
+### `CODEX_MODE: offline`
+
+**Meaning.** `GSTACK_OFFLINE` is set to an active value (anything other than
+empty, `0`, `false`, `off`, or `no`, such as `GSTACK_OFFLINE=1`). Both
+`gstack-codex-probe preflight` and skill preflight blocks skip Codex CLI,
+authentication, sandbox, and model checks without logging `codex_auth_failed`.
+Explicit opt-out (`GSTACK_NO_VOICE=1`, `CODEX_MODE=disabled`, or
+`codex_reviews=disabled`) and running inside the same harness (`under_codex` /
+`under_current_harness`) still take precedence. Outside coverage is reported as unavailable, never as a pass;
+workflows with a native fallback use it, and standalone `/review` skips the
+Codex pass cleanly.
+
+**Fix.** To re-enable outside Codex reviews, unset `GSTACK_OFFLINE` (or set
+`GSTACK_OFFLINE=0`) and re-run the review.
 
 **Expected result.** `CODEX_MODE: ready`.
 
@@ -464,6 +2525,15 @@ name (`/codex`, `/claude-code`) passes `--user-invoked` and still runs. This is
 phase's outside outcome (`status: disabled`, `outcome: not_run`,
 `reason: consent_missing`).
 
+Two environment variables turn outside reviews off for one session without
+changing `config.yaml`, and they win over a stored `enabled`:
+`GSTACK_NO_VOICE=1` (or `true`, any case) and
+`CODEX_MODE=disabled`. Automatic sends (`run-with-timeout`,
+`gstack-outside-voice`, `gstack-claude-code`) and automatic plan-review probes
+(`role-ready`) refuse with `OUTSIDE_CONSENT: consent_missing` (exit 3) and tell
+you to unset the variable. A review you ask for by name (`/codex`,
+`/claude-code`) still runs.
+
 **Fix.** To allow outside reviews again:
 
 ```bash
@@ -489,16 +2559,43 @@ gstack-config set codex_reviews disabled
 ```
 
 **Expected result.** Later reviews print `Codex review skipped (codex_reviews disabled)`
-or `CODEX_MODE: disabled`, and /ship and /review show the outside review as not run.
+or `CODEX_MODE: disabled`, and /gstack-ship and /review show the outside review as not run.
 
 ---
 
-## /ship, /review and /document-release
+<a id="outside-voice-unavailable"></a>
+### `Outside voice unavailable: <cause>. Fix: <fix>. Continuing to ... (OUTSIDE_VOICE_UNAVAILABLE)`
+
+**Meaning.** `/plan-ceo-review`, `/plan-eng-review` or `/plan-devex-review` ran
+without a second opinion. The outside provider (Codex, or Claude Code under the
+Codex host) did not run or failed, and the native fallback could not supply a
+bounded review either. That fallback dispatches the built-in Plan subagent in
+the background next to a five-minute background timer, and stops whichever is
+still running when the other ends. The cause names which part was missing:
+`Plan agent type not offered`, `TaskStop not offered`, `background tasks
+unavailable`, `no complete report within five minutes`, or a failed status.
+The review-log row carries the same cause as `unavailable_reason`. Claude Code
+2.1.277 removed the TaskOutput tool the fallback used before, so on older
+gstack every native fallback on current Claude Code ended here.
+
+**What is kept.** The native plan review itself is complete. The row is
+recorded with `status: unavailable`, never as a clean review; a late or partial
+reviewer result is not counted.
+
+**Fix.** Repair the provider the line names: install it, or run `codex login`
+(in your terminal or Git Bash). For the native fallback, run Claude Code 2.1.277
+or later with background tasks enabled (`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`
+unset, not in bare mode). Then re-run the review.
+
+**Expected result.** An `OUTSIDE VOICE (...)` report, or `CODEX SAYS (plan
+review — outside voice)` when the provider runs.
+
+## /gstack-ship, /review and /document-release
 
 <a id="ship-no-version-source"></a>
 ### `Shipped without a version change: no version source is configured (no VERSION file, no .gstack/version-path). ...`
 
-**Meaning.** /ship found no version file it owns: there is no `VERSION`, no
+**Meaning.** /gstack-ship found no version file it owns: there is no `VERSION`, no
 `.gstack/version-path`, or release automation (release-please, Changesets,
 semantic-release, a workspace monorepo, a placeholder package.json version)
 owns the version. This is `not run` for the version bump.
@@ -506,19 +2603,19 @@ owns the version. This is `not run` for the version bump.
 **What is kept.** Everything else ships. No bump, no CHANGELOG version header,
 no `vX.Y.Z` PR title prefix.
 
-**Fix.** To have /ship version releases, create `VERSION`, or pin the file:
+**Fix.** To have /gstack-ship version releases, create `VERSION`, or pin the file:
 
 ```bash
 echo package.json > .gstack/version-path && git add .gstack/version-path
 ```
 
-**Expected result.** The next /ship bumps that file and writes a CHANGELOG header.
+**Expected result.** The next /gstack-ship bumps that file and writes a CHANGELOG header.
 
 <a id="ship-version-source-broken"></a>
 ### `gstack-version-bump: classify: version source is broken: <path> ...`
 
 **Meaning.** The pinned version file does not exist, is empty, unreadable, or
-contains no parsable version. /ship stops instead of inventing `0.0.0.0`.
+contains no parsable version. /gstack-ship stops instead of inventing `0.0.0.0`.
 
 **What is kept.** Nothing was written.
 
@@ -529,12 +2626,139 @@ contains no parsable version. /ship stops instead of inventing `0.0.0.0`.
 <a id="review-base-stale"></a>
 ### `BASE_REFRESH: stale <rev>` / `Base coverage: stale at <rev>`
 
-**Meaning.** /review could not fetch the base branch (offline, no credentials,
-or a read-only `.git` such as Codex's sandbox), so it reviewed against your
-local `origin/<base>` at `<rev>`.
+**Meaning.** /review did not refresh the base branch, so it reviewed against your
+local `origin/<base>` (or local `<base>` when that ref is missing) at `<rev>`. It
+skips the fetch when `GSTACK_OFFLINE=1` is set or no `origin` remote is configured,
+and reports stale when the fetch fails (offline, no credentials, or a read-only
+`.git` such as Codex's sandbox).
 
-**Fix.** Run `git fetch origin <base>` outside the sandbox and rerun /review if
-the base has moved.
+**Fix.** Unset `GSTACK_OFFLINE`, add an `origin` remote if needed, or run
+`git fetch origin <base>` outside the sandbox, and rerun /review if the base has moved.
+
+<a id="review-content-changed"></a>
+### `review_freshness: STALE content changed during review: the tree moved from <start> to <end> while <skill> ran ...` / **Review records missing or mismatched**
+
+**Meaning.** The working tree changed between the pass's `gstack-review-log --start` and
+its logged row: an edit, commit or merge landed while reviewers were still reading. The
+reviewers may not have seen that change, so the row's `review_binding.state` is `changed`.
+Review records fingerprint with `gstack-wtree --review`, which skips untracked root dot-folders
+that hold no tracked file (never `.github/` or `.gstack/`), so a test lane's scratch folder alone
+does not move the tree.
+Step 11.5 cannot bind it and inserts `9 → 10 → 11 → 11.5`. Logging the same results again
+cannot repair it.
+
+**Fix.** Keep the checkout frozen (no edits, commits, merges or pushes) from a pass's start
+until every reviewer in it has returned and its row is logged. If the mid-pass change was
+your own fix to that pass's findings, log the pass with `"converged":false` and the fix
+as `"action":"fixed"`. `gstack-review-plan` then picks the repeat, never a fix-check since GST-3562: a fix
+after round 1 gets a full round 2 on the range, and a fix in the last round gets the
+read-only final review. Step 11.5 binds that pass's record. Rerun Step 11's native pass on the same frozen tree.
+
+**Expected result.** `gstack-review-read` shows both records at one tree with
+`review_freshness` `CURRENT`, and Step 11.5 continues to Step 12.
+
+<a id="ship-preflight-run-open"></a>
+### `STOP: /gstack-ship run <id> is open on this checkout and past its preflight (<record>; state …, beat_age …; …) ...`
+
+**Meaning.** A full `gstack-ship-preflight` (Steps 1-3) ran on a checkout where a
+/gstack-ship run already passed them and has not finished. A full preflight merges the
+base into the working tree, and that run's review readers diff this tree, so the
+merge would void their pass (gbrain-evals#317). /gstack-ship passes `--run <id>` (Step 1:
+the preamble's `SESSION_ID`; `ship/DRIVER.md` Phase 2: the run dir's name). Once
+Steps 1-3 succeed, preflight opens the run in the checkout's run record (the
+git dir's `gstack-ship-run`, [ship-policy.md](ship-policy.md#what-ends-a-run)).
+The run stays open until a gstack command ends it: `gstack-ship-release finish`
+removes the record, `gstack-ship-receipt stop` marks it stopped,
+`gstack-skill-end` marks it finished, and `gstack-ship-run abandon` ends a run
+that stopped working. No timer ends it, so a run that has waited two hours on CI
+still blocks (GST-3260). A stopped, finished or abandoned record of another run
+never blocks: the new run replaces it. A bare marker an older gstack wrote
+(state `legacy`) and a record gstack can't read (state `unreadable`) block as
+open. /gstack-ship's own first preflight, or a rerun after a Step 3 STOP, is never
+refused. A `--run` the record already names stops with `/gstack-ship run <id> already
+ended on this checkout` (or `already stopped`): a run id names one /gstack-ship run.
+
+**What is kept.** Nothing ran: no fetch, no merge, the tree is untouched.
+
+**Fix.** Rerun Step 5 with `gstack-ship-preflight --tests-only`, which never
+merges, or let that /gstack-ship finish. If that run is no longer working, end it with
+the `gstack-ship-run abandon` command the STOP prints, from the earliest time it
+prints ([ship-run-abandon-refused](../crew/docs/troubleshooting.md#ship-run-abandon-refused)), then rerun. A
+reused `--run` id needs a new id.
+
+**Expected result.** The preflight continues to `STATUS:` and `MERGE:`.
+
+<a id="ship-preflight-run-unrecorded"></a>
+### `STOP: cannot record /gstack-ship run <id> on this checkout's lease (...)`
+
+**Meaning.** `--run` was given, but `gstack-lease touch` could not open the run
+on the checkout's lease, for example while a live process holds its lock.
+Unrecorded, a later full preflight could not be refused, so preflight stops
+before the fetch instead of going on unprotected.
+
+**What is kept.** Nothing ran: no fetch, no merge.
+
+**Fix.** Do what the parenthesized `gstack-lease` line names (wait for the
+process holding `<git dir>/gstack-leases/.lock`), then rerun.
+
+<a id="ship-lane-not-carried"></a>
+### `STOP: SHIP_LANE_NOT_CARRIED: lane <label> did not carry from a verified CI run at this tree, and preflight never starts a mapped lane on its own ...`
+
+**Meaning.** `gstack-ship-preflight`, full or `--tests-only`, was given a lane whose exact
+command `origin/<base>`'s `.gstack/pregate.json` maps in `ship_lanes_from`,
+and no verified CI run carries it at this tree: the `CI_CARRY: none
+label=<label> (<reason>)` line above the STOP says why (`no_run`: CI has not
+run this tree yet; `dirty_tree`: uncommitted work; `tree_mismatch`: the run
+tested a merge of the branch with main that counts for no commit here). A
+`pull_request` run that tested the branch merged onto a newer main still
+carries when only the base moved: the merge is of this pushed head, and the
+branch's own added and removed lines in it are byte-identical to the head's at
+the same places, so main changed no line the branch changes and none next to
+one. That is safe because the run tested
+exactly the branch's changes on a newer main, and land checks the tree that
+lands with `land.merged_ci` ([ship-policy.md](ship-policy.md#ci-carry-base-moved)).
+When that rule refuses, a `CARRY_DIAGNOSIS:` line says why: main also changed
+a line the branch changes or one next to it, or the merge is of another commit. A mapped lane is the full suite, which can
+take most of an hour on a small machine (gbrain #9662: a 50-minute unit lane on
+4 CPUs), so preflight never starts it on its own, whatever the reason (GST-3019;
+a full preflight did until GST-3277).
+
+**What is kept.** Nothing ran: no lane, mapped or not, started. The pregate
+line above it is the pregate's own verdict.
+
+**Fix.** Follow the `NEXT:` lines. Commit and push the tree, dispatch the
+workflow they name (`gh workflow run <workflow> --ref <branch>`), wait with
+`gstack-ci-carry wait --base <base>`, and once it prints `CI_WAIT: green`
+rerun with `--tests-only` and the same `--lane` flags, which then carries the
+lane (a full preflight rerun with the same `--run` would stop on its open run). A workflow with no
+`workflow_dispatch` trigger, or a run profile that accepts no dispatched run,
+cannot be dispatched, so the `NEXT:` line says so: merge `origin/<base>` into
+the branch and push it, or, on a pull request you cannot push to, ask its
+author to. To run the lane on this machine instead, rerun with `--tests-only`
+and `--run-uncarried-here`.
+
+**Expected result.** `LANE: <label> carried run=<id>/<attempt> …`, or with
+`--run-uncarried-here`, `LANE: <label> pass …` from the run here.
+
+<a id="ship-base-unknown"></a>
+### `STOP: SHIP_BASE_UNKNOWN: --base <base> names no commit here ...`
+
+**Meaning.** `gstack-ship-preflight --audit --base <base>` could not resolve
+the base to a commit. A value that looks like a commit sha (7 to 64 hex
+characters) is tried as a commit this checkout holds first, then
+`origin/<base>`. Before GST-3019 a sha was read as `origin/<sha>`, which
+resolved to nothing and printed `CONTEXT: … files=0`, an empty diff that
+looked like a branch with no changes.
+
+**What is kept.** Nothing ran: no diff, commit list, coverage map or plan
+lookup was written.
+
+**Fix.** Pass the base branch name after `git fetch origin
++refs/heads/<name>:refs/remotes/origin/<name>`, or a commit sha this checkout
+holds (`git fetch origin <sha>` first when it does not), then rerun.
+
+**Expected result.** `CONTEXT: diff=… files=<n> commits=<n>` for the diff
+against that base.
 
 <a id="review-fingerprint-tmpdir"></a>
 ### `gstack-wtree: cannot create a temp index under <dir>; set TMPDIR to a writable directory` / `gstack-review-log: cannot create a private object directory under <dir>; no working-tree fingerprint. Set TMPDIR to a writable directory.`
@@ -558,14 +2782,14 @@ directory), or make `.git/objects` writable.
 <a id="plan-audit-not-run"></a>
 ### `Plan completion audit: not run (no plan is bound to this branch and no docs/designs/ file matches). Fix: ...`
 
-**Meaning.** /ship and /review audit a PR against the plan bound to its branch
+**Meaning.** /gstack-ship and /review audit a PR against the plan bound to its branch
 (plan mode, /autoplan, or a `Plan: <path>` line in the PR body). With none bound
 and no matching `docs/designs/` file, they no longer pick the newest unrelated
 plan; the audit is `not run`.
 
 **Fix.** Add `Plan: docs/designs/<file>.md` to the PR body, or run /autoplan.
 
-**Expected result.** The next /ship or /review prints the audit against that plan.
+**Expected result.** The next /gstack-ship or /review prints the audit against that plan.
 
 <a id="plan-eng-review-not-persisted"></a>
 ### `PERSISTED: no` / `PERSIST: gstack-review-log '{...}'` / `no saved Eng Review: run the PERSIST: line ...`
@@ -574,7 +2798,7 @@ plan; the audit is `not run`.
 a delegating agent keeps the reviewer read-only, so it cannot edit the plan it
 judges). The review completed: it ends `DONE` with `PERSISTED: no`, records
 telemetry `success`, and returns the full report and decision ledger in its
-reply. Nothing was saved, so /ship's readiness dashboard has no Eng Review
+reply. Nothing was saved, so /gstack-ship's readiness dashboard has no Eng Review
 record and reports NOT CLEARED with "no saved Eng Review". A real failure (a
 permitted save that failed, stale evidence) still ends `BLOCKED`.
 
@@ -591,7 +2815,7 @@ review-log command with this review's values.
 Or rerun /plan-eng-review where it may write its report and log.
 
 **Expected result.** `gstack-review-read` lists the `plan-eng-review` entry and
-/ship's dashboard shows the Eng Review row (CLEAR when its status is `clean`).
+/gstack-ship's dashboard shows the Eng Review row (CLEAR when its status is `clean`).
 
 <a id="learnings-bun-missing"></a>
 ### `gstack-learnings-search: bun not found on PATH, so learnings could not be read. Fix: ...`
@@ -622,6 +2846,15 @@ file in `${TMPDIR:-/tmp}`. A sandbox that blocks it used to drop the entry silen
 
 **Fix.** `export TMPDIR=<a writable directory>` and log again.
 
+<a id="learnings-append-failed"></a>
+### `gstack-learnings-log: could not append to <file> (<reason>), so the learning was not recorded.`
+
+**Meaning.** The entry passed validation, but appending it to the project's
+`learnings.jsonl` failed (the reason in parentheses is the underlying error, such
+as a permission or disk-space error). It exits 1 and writes nothing for this entry.
+
+**Fix.** Make `<file>` and its directory writable (or free disk space), then log again.
+
 <a id="plan-tune-not-calibrated"></a>
 ### `CALIBRATION: not calibrated: no recorded signals`
 
@@ -630,11 +2863,85 @@ has nothing to calibrate from. It no longer says "calibrated".
 
 **Fix.** Answer more registered questions, then `gstack-developer-profile --derive`.
 
+<a id="artifact-case-collision"></a>
+### `ARTIFACTS_SYNC: attention: case-collision held=<N> names=<names>. Artifact paths differ only by letter case, ...`
+
+**Meaning.** The artifacts repo holds paths that differ only by letter case,
+such as `projects/MyApp/` and `projects/myapp/`. A Mac or Windows disk stores
+them as one file, so git there would stage a write under the other spelling,
+and sync would report success while one spelling stays modified and the other
+machines read stale data (#3220). Sync now holds every queued file under such a
+path instead of staging it: the file stays queued, everything else keeps
+syncing, and the status is `collision` rather than `ok`. When only one
+spelling is tracked, that spelling keeps syncing and only the new alias is
+held; when neither is tracked yet, both wait. `<names>` are the colliding folder or file names; `gstack-brain-sync
+--status` lists the held paths in `message`. A local commit that would push a
+new alias to the remote (two machines created both spellings at once) is
+refused with status `error` and kept locally.
+
+Nothing is repaired automatically. Slug resolution and skill start are
+unaffected; only the sync holds files.
+
+**Fix.** Keep one spelling, by hand, on one machine:
+
+1. Choose the spelling to keep: the one `gstack-slug` prints in that project
+   today. If the project resolves to different spellings (a remote URL typed
+   two ways, a folder reached as `~/code/MyApp` and `~/code/myapp`), make it
+   stable first: fix the remote URL's case, or set `GSTACK_PROJECT_SLUG`.
+2. Fold the other spelling's tracked files into the kept one. Read both
+   spellings from git, because a Mac's working tree shows only one of them,
+   and the working files too, because they hold the held, unsynced writes.
+   This loop covers the dropped spelling's tracked files and its untracked
+   ones (held writes that never synced). It folds JSONL logs (concatenated,
+   duplicate lines dropped) and prints every other file for you to decide:
+
+   ```bash
+   cd ~/.gstack
+   keep=projects/MyApp; drop=projects/myapp
+   { git -c core.ignorecase=false ls-files -- "$drop"; git -c core.ignorecase=false ls-files --others -- "$drop"; } | sort -u | while IFS= read -r f; do
+     rel=${f#"$drop"/}
+     case "$rel" in *.jsonl) ;; *) echo "decide by hand: $f"; continue ;; esac
+     { git show ":$keep/$rel"; git show ":$f"; cat "$keep/$rel" "$f"; } 2>/dev/null | awk '!seen[$0]++' > "$HOME/.gstack-fold.tmp"
+     mkdir -p "$keep/$(dirname "$rel")" && mv "$HOME/.gstack-fold.tmp" "$keep/$rel"
+     git -c core.ignorecase=false add -f -- "$keep/$rel"
+     git -c core.ignorecase=false rm -q --cached --ignore-unmatch -- "$f"
+     echo "folded: $keep/$rel"
+   done
+   ```
+
+   For each file it prints (Markdown, JSON snapshots such as
+   `decisions.active.json`), compare `git show ":$keep/<file>"` with
+   `git show ":$drop/<file>"`, write the content to keep to `"$keep/<file>"`,
+   then run the same `git -c core.ignorecase=false add -f -- "$keep/<file>"`
+   and `git -c core.ignorecase=false rm -q --cached --ignore-unmatch -- "$drop/<file>"`. Never
+   concatenate a JSON snapshot. Then commit and push:
+
+   ```bash
+   git -c core.ignorecase=false commit -m "repair: fold $drop into $keep"
+   git push origin HEAD
+   ```
+
+   On Linux the two folders are separate on disk: after the commit, check
+   that `git -c core.ignorecase=false ls-files --others -- "$drop"` lists
+   nothing you have not folded or moved, then remove the dropped folder
+   (`rm -r "$drop"`). On a Mac or Windows they are the same folder, so do
+   not remove anything.
+3. Clear the held records of the dropped spelling and queue the kept files:
+   `gstack-brain-sync --skip-file <dropped path>` for each held path that
+   `--status` lists, then `gstack-brain-enqueue <kept path>` for each
+   `folded:` line and each file you moved by hand, and
+   `gstack-brain-sync --once`.
+4. On every other machine, let the next skill start pull the repair (or run
+   `git -C ~/.gstack pull`). The line disappears once no tracked path
+   differs only by case.
+
 <a id="skill-start-former-bucket"></a>
 ### `gstack: earlier data for this project is in projects/<slug> (a worktree's old bucket). Merge it: ...`
 
-**Meaning.** Linked worktrees now share the main checkout's project identity.
-Learnings and checkpoints a worktree wrote under its own old bucket still exist.
+**Meaning.** Earlier learnings, decisions, or checkpoints exist in a previous bucket
+that is no longer this checkout's active bucket — for example, a linked worktree's
+old bucket, the bucket used before a checkout's remote URL changed, or an unowned
+legacy bucket left aside during fresh-machine isolation.
 
 **Fix.** Merge them (logs are de-duplicated, conflicts listed, nothing overwritten):
 
@@ -645,6 +2952,41 @@ gstack-slug --adopt-legacy --from <slug>
 Or stop the reminder: `gstack-slug --adopt-legacy --dismiss <slug>`.
 
 ---
+
+<a id="review-required-no-readers"></a>
+### `gstack-review-plan: not run (commits after the reviewed head would ship with no reviewer ...) (review_required_no_readers)`
+
+**Meaning.** After a full review pass (`--last full`), the plan was told the
+step fixed nothing: no `--fixed-blocking`, `--fixed-below`,
+`--touched-gate` or `--blocking-open`. But `--range-base` shows the PR has its
+own new commits since the reviewed head. Planning `done` there would ship those
+commits with no reviewer, so the plan refuses (exit 3) and prints no plan;
+`gstack-review-dispatch pass` stops on it before it creates any reader. Before
+this refusal, a round-2 /gstack-ship could report the review done with nothing read
+(GST-3187).
+
+**Fix.** Pass the flags that hold for what the step changed and plan again:
+`--fixed-blocking` for a fixed blocker, `--fixed-below` for fixes below the
+floor, `--touched-gate` when a fix edited a gate-class path. A gate-class edit
+on its own now plans a full pass on the range. If the commits since
+`--range-base` are not review fixes, pass the head the review actually read as
+`--range-base`.
+
+<a id="spawn-output-incomplete"></a>
+### `SPAWN_OUTPUT_INCOMPLETE`
+
+**Meaning.** gstack ran a command (usually git or gh) and the command's
+result carried an error, so its output could be incomplete. The usual cause
+is ENOBUFS: the output was larger than the read limit (maxBuffer). Bun can
+report that with exit status 0 and the output cut off part way, so gstack
+treats the read as failed whatever the status says. A scanner, gate or git
+read that sees this stops or reports a failure instead of judging part of
+its input. The line names the command and the error.
+
+**Fix.** Rerun once. If it repeats, the output really is that large: narrow
+the commit range or paths the command reads, then rerun. Report a repeat on a
+normal-sized repository to the gstack maintainers with the command the line
+names.
 
 ## Design skills
 
@@ -669,13 +3011,70 @@ If the message names a missing timeout tool, install coreutils (`gtimeout`) or p
 **Expected result.** The next design skill prints `DESIGN_READY`.
 
 <a id="design-image-model-invalid"></a>
-### `GSTACK_DESIGN_IMAGE_MODEL="<value>" is not a gpt-image model name (expected something like gpt-image-2); fix it or unset it to use gpt-image-2`
+### `GSTACK_DESIGN_IMAGE_MODEL="<value>" is not a gpt-image model name ...` (or `... is not a Gemini model name, and the design provider is gemini`)
 
-**Meaning.** The design binary refuses an image tool model override that is not
-a `gpt-image-*` model name, before sending any request.
+**Meaning.** The design binary refuses a model override that does not fit the
+picked provider, before sending any request. On OpenAI the image tool model
+must be a `gpt-image-*` name; on Gemini, `GSTACK_DESIGN_IMAGE_MODEL` and
+`GSTACK_DESIGN_MODEL` must be `gemini-*` names. A Gemini 404 for a model also
+points here.
 
-**Fix.** `export GSTACK_DESIGN_IMAGE_MODEL=gpt-image-2` (or another gpt-image
-model your key can use), or `unset GSTACK_DESIGN_IMAGE_MODEL`.
+**Fix.** `unset GSTACK_DESIGN_IMAGE_MODEL GSTACK_DESIGN_MODEL` to use the
+defaults, or set models the picked provider and your key can use.
+
+<a id="design-no-image-key"></a>
+### `No image API key found (OpenAI or Gemini).`
+
+**Meaning.** `$D` found neither an OpenAI key (`~/.gstack/openai.json`,
+`OPENAI_API_KEY`) nor a Gemini key (`~/.gstack/gemini.json`,
+`GEMINI_API_KEY`). Design skills fall back to HTML wireframes.
+
+**What is kept.** Nothing was sent or spent.
+
+**Fix.** Create a Gemini key at https://aistudio.google.com/apikey and turn on
+billing for its Google Cloud project (Gemini image models have no free tier), then
+`export GEMINI_API_KEY=<key>` or `printf %s "$KEY" | $D setup --provider gemini --key-stdin`.
+
+**Expected result.** The next design command prints `Using Gemini key from ...`.
+
+<a id="design-provider-invalid"></a>
+### `GSTACK_DESIGN_PROVIDER="<value>" is not a design provider (expected openai or gemini).`
+
+**Fix.** `export GSTACK_DESIGN_PROVIDER=gemini` (or `openai`), or
+`unset GSTACK_DESIGN_PROVIDER` to let `$D` pick (OpenAI when its key is set,
+else Gemini).
+
+<a id="design-provider-no-key"></a>
+### `GSTACK_DESIGN_PROVIDER=<provider> but no <Provider> key was found`
+
+**Meaning.** You picked a provider explicitly and it has no key, so `$D`
+stopped before any request instead of quietly using the other one.
+
+**Fix.** Set that provider's key (`GEMINI_API_KEY` or `OPENAI_API_KEY`), run
+`$D setup --provider <provider>`, or unset `GSTACK_DESIGN_PROVIDER`.
+
+<a id="design-gemini-key-rejected"></a>
+### `Gemini API error (400|403, model <model>, key from <source>): ...`
+
+**Meaning.** Google rejected the key (`API_KEY_INVALID`), or the key's Google
+Cloud project has the Generative Language API turned off. The message names
+where the key came from, never the key.
+
+**Fix.** Create a key at https://aistudio.google.com/apikey and run
+`$D setup --provider gemini`, or enable the Generative Language API for the
+key's project. To use OpenAI instead: `export GSTACK_DESIGN_PROVIDER=openai`.
+
+<a id="design-gemini-quota"></a>
+### `Gemini API error (429 ...): ... no image quota left today`
+
+**Meaning.** The key's daily quota for the model is used up, or the key has no
+billing. Google lists no free tier for any Gemini image model, so a key without
+billing gets a 429 with `limit: 0` on its first image request; `$D` then says
+`Gemini image models have no free tier`. `$D` does not retry this; a
+short-term 429 is retried after Google's suggested delay.
+
+**Fix.** Enable billing for the key in Google AI Studio, wait for the daily
+reset, or `export GSTACK_DESIGN_PROVIDER=openai`.
 
 <a id="design-taste-profile-unavailable"></a>
 ### `TASTE_PROFILE_UNAVAILABLE: could not resolve the project slug (gstack-slug failed). Fix: run ./setup.`
@@ -696,731 +3095,6 @@ buys the same image twice and never overwrites an existing image.
 
 **Fix.** Follow the printed fix (free disk space, make the folder writable, or
 pick a new `--output`), then copy the recovery file to where you want it.
-
----
-
-## Codex and other env-var hosts
-
-<a id="gstack-no-install-found"></a>
-### `gstack: no install found (tried <path>). Fix: ./setup --host <host> from your gstack checkout; ./setup --status shows it.`
-
-**Meaning.** On Codex, Factory, OpenCode, Cursor, Copilot and Kiro every bash
-block finds gstack on its own: an exported `GSTACK_ROOT` (with `bin/` and
-`lib/`), then a repo-local install, then the host's global install
-(`$CODEX_HOME/skills/gstack` on Codex). None existed.
-
-**Fix.**
-
-```bash
-cd <gstack checkout> && ./setup --host codex   # or your host
-./setup --status
-```
-
-**Expected result.** `./setup --status` lists the install and says the router is
-a real file and its section links resolve.
-
-<a id="setup-status-router-symlink"></a>
-### `router is a symlink, which Codex skips` / `section links: N of M broken (first: ...)`
-
-**Meaning.** `./setup --status` checks each registered install. Codex ignores a
-symlinked SKILL.md, and a broken section link means a carved skill cannot load
-its next step.
-
-**Fix.** `cd <source> && ./setup --host <host>` (the command is printed).
-
-<a id="setup-skill-copy-saved"></a>
-### `saved your edited <path> to <backup> (setup rewrites gstack's SKILL.md copies on every run)`
-
-**Meaning.** Installed router and nested SKILL.md files are now real copies,
-rewritten by every setup. Your hand edit was saved first.
-
-**What is kept.** Your edit, at `<backup>`. Move the customization into your own skill.
-
-<a id="setup-skill-copy-backup-failed"></a>
-### `error: could not back up an edited SKILL.md copy under <root>; the previous runtime root is unchanged`
-
-**Fix.** Fix permissions on `<state root>/backups`, then `./setup --host <host>`.
-
-<a id="upgrade-not-a-checkout"></a>
-### `ERROR: <dir> is not a gstack checkout; nothing was changed. Re-run Step 2.` / `INSTALL_DIR is not set: re-run Step 2 ...`
-
-**Meaning.** /gstack-upgrade now checks, before any git command, that it is
-inside gstack's own checkout. A block ran without the path Step 2 printed, so it
-stopped instead of touching your project.
-
-**Fix.** Run Step 2 again and prefix the block with `INSTALL_DIR=<printed path>`.
-On Windows (Git Bash) with `INSTALL_DIR` set correctly, older /gstack-upgrade
-text compared two spellings of the same path and refused anyway; recover with
-`cd <install dir> && git pull --ff-only --autostash && ./setup` (see
-[the hook false positive](#setup-hook-does-not-parse)).
-
-<a id="skill-over-size-limit"></a>
-### `<host>/<skill>/SKILL.md is <bytes> bytes, over the 160,000-byte limit. Fix: carve sections with usesLazySections() for this skill.`
-
-**Meaning.** For contributors: hosts read at most 160,000 bytes of one SKILL.md.
-`bun run gen:skill-docs` fails in the repo and warns under `--install-root`.
-
----
-
-## Setup and auto-update
-
-<a id="bun-too-old"></a>
-### `gstack needs Bun 1.3.3 or newer (1.4.2 recommended); found <version> at <path>. Nothing was installed or changed.`
-
-**Meaning.** Bun older than 1.3.3 silently ignores the build flags that stop
-gstack's compiled tools from reading a project's `.env`, so setup refuses it
-before writing anything. The same link appears on two warnings that do not stop
-setup: `warning: gstack is tested on Bun 1.4.2 (CI pin); found <version>` (1.3.3
-up to 1.4.2 works but is untested) and `warning: could not read the Bun version
-(...)` (setup continued; check `bun --version`).
-
-**Fix.**
-
-```bash
-bun upgrade
-./setup
-```
-
-**Expected result.** `bun --version` prints 1.4.2 or newer and setup finishes
-with no Bun warning.
-
-<a id="auto-update-bun-too-old"></a>
-### `gstack auto-update: update held (bun-too-old: found Bun <version> at <path>; gstack <version> needs <floor> or newer); nothing was installed or changed. Fix now: ...`
-
-**Meaning.** Team-mode auto-update fetched a release whose setup needs a newer
-Bun than the one setup would run. It left your checkout and installed skills at
-the current revision and prints this line once per session start. (An older
-auto-updater running its first update cannot make this check.)
-
-**Fix.** `bun upgrade`; the next session start resumes the update. To update
-now: `bun upgrade && cd <gstack checkout> && git pull --ff-only && ./setup`.
-
-<a id="auto-update-incomplete"></a>
-### `gstack auto-update: setup did not finish (<reason>); installed skills may be out of date. gstack retries automatically. Fix now: cd <dir> && ./setup`
-
-**Meaning.** The pull worked but setup (or migrations) failed. gstack no longer
-says "just upgraded". It retries after 1 hour, then 6, then 24, and prints this
-line once per session start. A `(bun not found on PATH)` reason means install
-Bun first.
-
-**What is kept.** The previous install stays active.
-
-**Fix.** Run the printed command.
-
-<a id="auto-update-pull-failed"></a>
-### `gstack auto-update: git pull did not finish (exit N: ...); gstack is not updating. Fix now: ...`
-
-**Fix.** `cd <gstack checkout> && git pull --ff-only && ./setup`.
-
-<a id="setup-hook-does-not-parse"></a>
-### `gstack setup: refusing to register hooks that do not parse (Claude Code would block tool calls with them): <file>:<line>: <error>`
-
-**On Windows (Git Bash), from 1.91.31: a false positive.** If every
-TypeScript hook fails with `bun could not bundle the TypeScript entry` (the
-question-log, question-preference, auq-error-fallback and timeline-stop hooks,
-`/autoplan`'s publication hook and `/plan-ceo-review`'s mode-handoff hook),
-your hooks are fine. Git Bash handed Bun its paths as `C:/…` while the checker
-looked them up as `/c/…` (#3088, #3100); the checker on main reads both
-spellings. The same Git Bash spelling made `/gstack-upgrade` stop with
-`ERROR: <dir> is not a gstack checkout; nothing was changed.` One recovery
-covers both: update by hand, then run setup from the update.
-
-```bash
-cd ~/.claude/skills/gstack && git pull --ff-only --autostash && ./setup
-```
-
-Use your install directory if it is not `~/.claude/skills/gstack` (`./setup
---status` prints it). Expected result: setup finishes with exit 0 and no
-refusal line, and later auto-updates go through.
-
-**Meaning, everywhere else.** Claude Code runs gstack's hook shims through
-`/bin/sh`, and a hook that does not parse exits 2, which blocks the tool call
-it guards in every session. Setup parse-checks every hook it registers and
-every hook a skill's frontmatter runs (`/autoplan`, `/careful`, `/freeze`,
-`/guard`, `/investigate` and `/plan-ceo-review`): the shim, the gstack shell
-helpers it sources (such as `careful/bin/hook-extract.sh` and
-`bin/gstack-state-root.sh`), and the TypeScript it runs with its local imports.
-A merge conflict marker line in any of those files fails as `unresolved merge
-conflict marker`, even when the file still parses (markers inside a heredoc, a
-string or a template literal do). The TypeScript is bundled from the gstack
-checkout, so the `tsconfig.json` or `bunfig.toml` of the project you run it
-from is never read. It registers the hooks that parse, skips the ones listed,
-finishes the rest of the install, and exits non-zero. Claude Code runs hooks
-straight from `~/.claude/skills/gstack`, so a skipped hook that an earlier
-setup registered, or that a skill runs, keeps running the broken file until it
-is fixed. This is a gstack bug, or a half-applied edit or merge in your
-checkout: report the printed `<file>:<line>`.
-
-**Fix.**
-
-```bash
-git -C ~/.claude/skills/gstack status   # half-applied edits or merge conflicts?
-git -C ~/.claude/skills/gstack checkout -- <file>   # or finish the merge
-cd ~/.claude/skills/gstack && ./setup
-```
-
-**Expected result.** Setup finishes with exit 0 and no refusal line.
-
-<a id="auto-update-hook-does-not-parse"></a>
-### `gstack auto-update: update held (hook-does-not-parse: <file>:<line>: <error>); nothing was installed or changed, and your current hooks keep running. ...`
-
-**On Windows (Git Bash), from 1.91.31: a false positive.** If the held
-reason is `<hook>.ts:1: bun could not bundle the TypeScript entry`, the
-release is fine: your installed checker misread Git Bash's `C:/…` paths
-(#3088, #3100), and the auto-updater checks every release with it, so it
-holds every release until you update once by hand. Recovery (this also clears
-`/gstack-upgrade`'s `is not a gstack checkout` refusal):
-
-```bash
-cd ~/.claude/skills/gstack && git pull --ff-only --autostash && ./setup
-```
-
-Use your install directory if it is not `~/.claude/skills/gstack`. Expected
-result: setup finishes with exit 0, the next session start prints no held
-line, and later updates install on their own.
-
-**Meaning, everywhere else.** Team-mode auto-update fetched a release with a
-hook that does not parse or still holds a merge conflict marker (the same
-check setup runs). It checked the incoming revision before moving your
-checkout, so your checkout, installed skills and registered hooks stay at the
-current revision. The incoming release's own `bin/gstack-hook-check` decides,
-so a checker bug in your install cannot hold later releases; your installed
-checker decides only when the incoming one crashes, prints nothing or prints
-a report it cannot verify. gstack checks again at the next update check and
-installs the first release whose hooks parse. This is a gstack bug: report the
-printed `<file>:<line>`.
-
-**Fix.** Wait for the next release. A manual `git pull` followed by `./setup`
-cannot be checked before the pull; setup then refuses the broken hook (see the
-entry above).
-
-<a id="auto-update-hook-check-unavailable"></a>
-### `gstack auto-update: update held (hook-check-unavailable: <reason>); nothing was installed or changed, and your current hooks keep running. ... Fix now: cd <dir> && git pull --ff-only --autostash && ./setup ...`
-
-**Meaning.** Neither the incoming release's hook checker nor your installed
-one gave a verified report on the incoming hooks (a crash, no output, an
-unreadable report, or no Bun to bundle the TypeScript hooks), so the
-auto-updater cannot tell whether moving your checkout would break Claude Code
-tool calls. It left your checkout, skills and hooks at the current revision.
-The `<reason>` names what each checker did.
-
-**Fix.** Run the printed command. Setup checks every hook it registers and
-says what is wrong (for example that Bun is missing).
-
-<a id="setup-runtime-root-contains-checkout"></a>
-### `gstack setup: refusing to replace <root> for <host>: this runtime directory contains the source checkout setup runs from (<checkout>), so replacing it would delete the checkout. Nothing was changed.`
-
-**Meaning.** Setup installs Codex, Factory, OpenCode, Cursor, Copilot and
-Antigravity by building a runtime root (such as `~/.cursor/skills/gstack`) and
-swapping it in for the old one, and Kiro by writing into `~/.kiro/skills/gstack`.
-Your gstack checkout lives at that root or inside it, so the swap would delete
-the checkout (#3084), and Kiro would link the checkout into itself. Setup refuses before
-writing anything. `./setup --status` and `gstack-doctor` suggest the move for
-that host instead of `./setup --host <host>`.
-
-**Fix.** Move the checkout out, then run setup from its new place. Setup
-prints the exact commands. When `~/.claude/skills/gstack` is a symlink to the
-checkout, the checkout takes the symlink's place:
-
-```bash
-rm ~/.claude/skills/gstack && mv ~/.cursor/skills/gstack ~/.claude/skills/gstack
-cd ~/.claude/skills/gstack && ./setup --host claude && ./setup --host cursor
-```
-
-Otherwise move it anywhere outside the host's skills directory:
-
-```bash
-mv ~/.cursor/skills/gstack ~/gstack && cd ~/gstack && ./setup --host cursor
-```
-
-**Expected result.** Both setups finish with exit 0, and `./setup --status`
-lists each host as `current`.
-
-<a id="host-renders-pruned"></a>
-### `pruned <dir> (<host> is not installed from this checkout): ...` / `kept <path>: not proven generated (...)` / `host-render backup: <dir> (...)`
-
-**Meaning.** A gstack checkout keeps skills only for the agents installed from
-it, listed in `.gstack-installed-hosts` in the checkout (#1694). Older installs
-rendered every agent's copy, so a global Claude install carried 632 `SKILL.md`
-files (34.7 MB) that Claude Code and Cursor-agent scan. setup removed the copy
-for an agent that is not installed from this checkout. Generated files were
-moved to the backup directory it printed; links into the checkout were removed;
-files it could not prove gstack generated (`kept ...`) were left in place.
-`prune.log` in the backup lists every path. The same prune runs once from the
-upgrade migration. Agents in the record are never pruned.
-
-**Fix.** Nothing, if you don't use that agent. To get an agent back, install
-it from this checkout, which records it and renders its skills:
-
-```bash
-./setup --host <name>
-```
-
-For an instruction-only agent you render by hand (Hermes, OpenClaw, GBrain),
-add its name to `.gstack-installed-hosts` first, then run
-`bun run gen:skill-docs --host <name>`. To restore one file, `mv` it back from
-the backup. A `kept` file is yours: move or delete it when you no longer need it.
-The backup sits in gstack's state root, which no agent scans; delete it once
-you are sure you don't need it (about 36 MB for a pre-1.91.65 Claude install).
-
-**Expected result.** The next `./setup` prints no `pruned` line, and
-`./setup --status` lists the agents you use.
-
-<a id="cso-windows-msvc-compile"></a>
-### `CSO unavailable: its native helper was not built (windows-msvc-compile)`
-
-**Meaning.** Visual Studio's compiler was found but the /cso native helper did
-not compile. setup prints the first compiler error. It used to say "install
-Visual Studio".
-
-**Fix.** Fix the printed compiler error, then re-run `./setup`.
-
-<a id="cso-build-or-publish-failed"></a>
-### `CSO unavailable: the native helper's <stage> step failed (...)` / `CSO publish step failed (...) for <revision>; previous CSO kept: <revision>`
-
-**Meaning.** The /cso native helper is optional. Its build prerequisites were
-present, but the `build` step (compiling the helper) or the `publish` step
-(swapping the new helper into `bin/` under a lock) failed. setup used to stop
-here (#3071); now it finishes everything else and says which step failed. When
-an earlier helper was installed and the failed publish restored it, setup
-prints `previous CSO kept` and /cso keeps using that helper; otherwise /cso
-reports `not assessed`. `interrupted` means the step was killed before it could
-record a result. The outcome is in `bin/.gstack-cso-build-result`, and
-`gstack-doctor`'s `cso` row reads the same record. The build output is in
-`bin/.gstack-cso-build.log`.
-
-**Fix.** Read the log, fix what it reports, then retry from your gstack checkout:
-
-```bash
-bun run build:cso && ./setup
-```
-
-On Windows, setup and the build use PowerShell 7 (`pwsh`) when it is installed
-and fall back to Windows PowerShell 5.1. The root cause of the staged files
-vanishing during publish in #3071 is still unknown; attach the log there if you
-hit it. CI sets `GSTACK_STRICT_BUILD=1`, which makes these failures fatal so
-build regressions cannot hide.
-
-**Expected result.** setup prints no CSO line, and the doctor's `cso` row is
-`ok`.
-
-<a id="cso-windows-docker"></a>
-### `Docker found at <path>, but native Windows Docker transport is not supported yet; static assessment only.` / `docker.exe at <path> is outside the trusted install locations (...)`
-
-**Meaning.** On Windows, /cso looks for `docker.exe` only under the install
-folders Windows reports for Program Files, Program Files (x86) and the Windows
-directory, by its real path, with no symlink or junction on the way. A
-user-writable directory is untrusted, because the Docker child carries
-registry credentials; that refusal cannot be overridden.
-
-Even a trusted `docker.exe` cannot run /cso's isolated containers yet: /cso
-admits only a local Unix Docker socket, and Docker Desktop on Windows speaks
-over a named pipe. /cso reports this and runs its static assessment only; no
-container or runtime check runs.
-
-**Fix.** For runtime checks, run /cso from Linux or macOS (WSL2 counts as
-Linux) with a local Docker socket. On Windows, static assessment is the
-supported mode; if the refusal named a user directory, install Docker Desktop
-under Program Files.
-
-<a id="cso-capacity"></a>
-### `Snapshot manifest cap exceeded: ...` / `64 MiB source cap exceeded: ...` / `Symlink or special source file: <path>`
-
-**Meaning.** /cso copies the repository into a private snapshot before any
-audit starts, and refuses the whole run when the snapshot would be incomplete
-or too large. Each message names the cap that applied:
-
-- **Snapshot manifest cap (16 MiB).** One entry per tracked or nonignored
-  untracked file; about 50,000 files fit.
-- **64 MiB source cap.** The full size of every such file outside dependency
-  and VCS directories counts, including files over 1 MiB whose contents are
-  withheld from the audit.
-- **Symlinks.** A tracked symlink anywhere in the repository stops the run.
-
-**Fix.** No setting raises these caps. Run /cso on a smaller checkout that
-holds the code you want audited and no symlinks. Add your file count or size to
-[#2993](https://github.com/garrytan/gstack/issues/2993).
-
-<a id="conductor-auq-hook-removed"></a>
-### `removed the AskUserQuestion preference hook: it breaks Conductor's native AskUserQuestion (#2207). ...`
-
-**Meaning.** In Conductor, setup no longer installs the plan-tune
-question-preference hook and removes one it added before. The other plan-tune
-hooks stay.
-
-**Fix.** To keep it anyway: `gstack-config set plan_tune_hooks yes`, then `./setup`.
-
-<a id="browse-extension-id-invalid"></a>
-### `Error: browse_extension_id '<v>' is not a Chrome extension ID ... Existing value left unchanged.`
-
-**Fix.** Copy the 32-letter ID (letters a to p) from `chrome://extensions`, then
-`gstack-config set browse_extension_id <id>`.
-
----
-
-## Install check (`gstack-doctor --check`) and the Capy installer
-
-`gstack-doctor --check` prints one `PASS | FAIL | SKIP <id>` row per component
-and ends with `gstack: ok <revision> for=<workflow>` (exit 0) or
-`gstack: fail <id,id>` (exit 1). Every FAIL row carries a `fix:` clause and one
-of the codes below. Read the trailer directly; never pipe `--check` through
-`tail` or another command whose exit status would replace the doctor's
-(docs/capy-install.md).
-
-<a id="doctor-component-missing"></a>
-### `FAIL <id> — <detail>; fix: <command> (COMPONENT_MISSING; ...)`
-
-**Meaning.** A component the selected workflow needs (`--for <skill>`,
-`--require <csv>`, or by default every host profile installed from this
-checkout) is not installed, not built, not current, or not authenticated. The
-row names it: `claude` or `codex` (a host profile missing or stale), `patch`
-(the Codex render lacks the model behavioral patch), `codex-cli` (the Codex CLI
-is required and absent or not logged in), `browse-bundle`, `browser` (Chromium
-does not launch or render), `cso` (the native helper is required and not
-built).
-
-**Fix.** Run the command in the row's `fix:` clause. For `browser`, that is
-`<checkout>/bin/gstack-browser-ensure`, which installs Chromium on first use
-when the installer skipped it (`SKIP browser (lazy; ...)`).
-
-**Expected result.** The row turns `PASS` and the trailer reads `gstack: ok`.
-
-<a id="doctor-runtime-below-minimum"></a>
-### `FAIL runtime — bun <version> ... (RUNTIME_BELOW_MINIMUM; ...)`
-
-**Meaning.** The Bun on `PATH` is absent, below gstack's security floor
-(1.3.3: older Bun ignores the no-autoload compile flags, see
-[bun-too-old](#bun-too-old)) or below the supported minimum (1.4.2, the CI pin
-and `engines.bun`). The dashboard (`gstack-doctor` without `--check`) warns on
-an untested version; `--check` fails it, because a gate run on an untested
-runtime is the incident this check exists for. The default Capy cloud image
-ships 1.3.14, so a fresh Capy machine fails here until the installer upgrades
-Bun.
-
-**Fix.** `bin/gstack-capy-install` upgrades Bun through setup's
-checksum-verified recipe before running `./setup`. By hand: download
-`https://bun.sh/install`, verify its SHA-256 against `GSTACK_BUN_INSTALL_SHA`
-in `bin/gstack-bun-version.sh`, then `BUN_VERSION=1.4.2 bash <file>` and
-re-run `./setup`.
-
-<a id="doctor-project-pin-mismatch"></a>
-### `FAIL pins — bun <version> outside engines.bun >=1.4.2 (package.json:<line>; ...) (PROJECT_PIN_MISMATCH; ...)`
-
-**Meaning.** The target project (`--project <path>`, default the git toplevel
-of the current directory, never the gstack checkout) pins a Bun or Node
-version the running one does not satisfy. Pins come from `package.json`
-(`packageManager`, `engines`), `.tool-versions`, `.nvmrc`, `.bun-version` and
-`bun-version:` / `node-version:` lines in `.github/workflows/*.yml`. A range
-(`>=1.4.2`) and an exact pin are told apart, and a CI pin keeps its platform
-lane: a Windows job's pin never fails a Linux run. The dashboard warns; `--check`
-fails. The row is `SKIP pins (no bun to evaluate the project pins)` when Bun
-is absent, never silent.
-
-**Fix.** Install the pinned version for this platform (the row names each
-constraint with its source), or change the project's pin. On Capy the row's
-fix is the exact bootstrapper command, `bash <skill>/scripts/install.sh`
-(the same command without `--check`): it installs the pinned Bun when the pin
-names a verified version and ends `gstack: ok`, or stops with
-`RUNTIME_PIN_CONFLICT` naming the pin to raise.
-
-<a id="doctor-revision-unmet"></a>
-### `FAIL revision — installed <version> (requested <ref>) (REVISION_UNMET; ...)`
-
-**Meaning.** `--revision <ref>` asked the doctor to certify a specific gstack
-revision (a VERSION string, tag, branch or commit) and the checkout is at
-another. An unmet revision is never `ok`.
-
-**Fix.** Move the checkout: `<checkout>/bin/gstack-upgrade` (the tip of the default
-branch; `/gstack-upgrade` interactively), or
-`git -C <checkout> fetch origin && git -C <checkout> checkout <ref> && ./setup`.
-`bin/gstack-capy-install --revision <ref>` never moves an existing checkout; it
-reports `gstack: ok <installed> (requested <ref>; run <checkout>/bin/gstack-upgrade to move)`.
-
-<a id="capy-install-runtime-conflict"></a>
-### `gstack-capy-install: Bun conflict: gstack needs >=<minimum>, <project> pins <constraint> (RUNTIME_PIN_CONFLICT; ...)`
-
-**Meaning.** The installer installs one verified Bun archive: gstack's
-supported minimum, or the project's exact pin when that pin is above the
-minimum and listed in the message's `verified archives:`. Here the two do not
-meet (for example the project pins `bun@1.3.14`, or a version gstack has no
-verified archive for), so the installer changed nothing and stopped before
-`./setup`.
-
-**Fix.** Pin a verified version in the project, upgrade gstack to a release
-that verifies the pinned version, or install gstack on a machine whose Bun the
-project accepts. `--project <path>` names
-the project whose pins apply.
-
-<a id="browser-ensure-failed"></a>
-### `gstack-browser-ensure: NEEDS_SETUP ... (BROWSER_UNAVAILABLE; ...)`
-
-**Meaning.** The first browser skill run on a machine installed without
-Chromium (`SKIP browser (lazy; gstack-browser-ensure installs on first use)`)
-tried to install it through `bunx playwright install chromium` under setup's
-lock, or Chromium is installed but does not launch.
-
-**Fix.** Read the installer output above: offline or proxied machines need
-network access to the Playwright CDN; on Ubuntu 24.04+ an AppArmor
-user-namespace error needs `GSTACK_CHROMIUM_NO_SANDBOX=1`; then re-run
-`<checkout>/bin/gstack-browser-ensure`. `--with-browser` on the installer
-front-loads the install on machines that want it now.
-
-<a id="capy-install-preflight-failed"></a>
-### `gstack-capy-install: preflight: <tool> not found (INSTALL_PREFLIGHT_FAILED; ...)`
-
-**Meaning.** The installer checks `git`, `curl`, `node` and `jq` before
-`./setup`, and installs Bun when it is absent or below the supported minimum.
-One of them is missing, or the Bun install script's checksum did not match
-`GSTACK_BUN_INSTALL_SHA` (the download is discarded, nothing runs).
-
-**Fix.** Install the named tool (`apt-get install -y jq`, Node from nodejs.org
-or nvm), then re-run `bin/gstack-capy-install`. A checksum mismatch means the
-upstream installer changed: update `GSTACK_BUN_INSTALL_SHA` only after
-reviewing the new script.
-
-<a id="upgrade-refused"></a>
-### `gstack-upgrade: <cause>; nothing was changed; fix: <command> (UPGRADE_REFUSED)`
-
-**Meaning.** `bin/gstack-upgrade` moves a checkout only by fast-forward to the
-tip of its remote default branch. It refused before changing anything: the
-directory is not a gstack checkout, HEAD is detached or on another branch (a
-pin), a tracked file is modified, a local commit is not on the remote branch,
-the incoming release's Bun floor is above the Bun on PATH, or another updater
-holds `<state root>/.setup-lock`. It never stashes, resets or discards.
-
-**Fix.** Resolve the named cause with the printed command (commit or move the
-listed changes, check out the default branch, move local commits to another
-branch), then re-run `bin/gstack-upgrade`. A reinstall that failed after the
-fast-forward is completed by the next run (`reinstall pending from <version>`).
-
-<a id="upgrade-busy"></a>
-### `gstack-upgrade: live gstack sessions hold this installation: pid <p> (<age>m), ...; nothing was changed; fix: ... (UPGRADE_BUSY)`
-
-**Meaning.** Several agents share this checkout (Capy subagents on one
-machine, say). Each session start writes a workflow lease,
-`<git dir>/gstack-leases/<harness pid>` (`bin/gstack-lease touch`, from
-`bin/gstack-skill-start`), and `bin/gstack-upgrade` refused before changing
-anything because a lease whose pid is alive and not in its own process
-ancestry exists: fast-forwarding would change gstack under a session
-mid-workflow. Leases older than 120 minutes are pruned; a lease whose
-process has exited never blocks. The upgrader's own session (the pid chain it
-runs under) never counts.
-
-**Fix.** Wait for those sessions to finish (`bin/gstack-lease list` shows
-every lease with its age and `alive|dead`), then re-run `bin/gstack-upgrade`.
-When you know they are idle, `GSTACK_UPGRADE_FORCE=1 bin/gstack-upgrade`
-proceeds. At a Capy session start the same refusal appears as
-`SELF_UPGRADE: skipped (live gstack sessions hold this installation: ...)`
-and the session continues on the installed revision.
-
-<a id="upgrade-fetch-failed"></a>
-### `gstack-upgrade: could not reach origin (...) (UPGRADE_FETCH_FAILED)`
-
-**Meaning.** The remote default branch could not be listed or fetched (offline,
-proxy, credentials), so `--check` cannot say whether the checkout is current.
-It never reports `current` without the fetch.
-
-**Fix.** Check network access to the checkout's origin
-(`git -C <checkout> remote -v`), then re-run.
-
-<a id="revision-below-minimum"></a>
-### `gstack: fail revision — installed <v> is below the supported minimum <m> (<cause>); fix: ... (REVISION_BELOW_MINIMUM)`
-
-**Meaning.** `capy/support.env` on the remote default branch declares the
-oldest revision whose installer, trailer and fix lines are honest
-(`GSTACK_MIN_REVISION`), and this checkout is older. The Capy skill
-bootstrapper reads it from `FETCH_HEAD`, so even a checkout that predates the
-file learns it. `--check` only reports (`fast-forward available`); install
-mode fast-forwards a clean, unpinned checkout, reinstalls and rechecks under
-one lock. The cause names why nothing moved: `pinned by --revision`, `pinned:
-HEAD is detached`, `tracked files changed: <files>`, `diverged: ...` or
-`auto-upgrade disabled` (`GSTACK_CAPY_AUTO_UPGRADE=0`). `gstack-doctor --check
---min-revision <m>` fails the revision row the same way.
-
-**Fix.** Run the fix clause: the bootstrapper without `--check`, or
-`<checkout>/bin/gstack-upgrade`. For a pin, drop `--revision` or pin a
-revision at or above the minimum. An interrupted install after the
-fast-forward leaves the trailer `fail`; the next install run completes it.
-
-<a id="capy-wrapper-stale"></a>
-### `gstack-capy-skill: owner action — Drive copy is wrapper <n>, minimum <m>; copy <root>/capy/skill/gstack/ (CAPY_WRAPPER_STALE)`
-
-**Meaning.** The Capy skill folder that ran (the bootstrapper's
-`GSTACK_CAPY_WRAPPER`) is older than the checkout's `GSTACK_CAPY_MIN_WRAPPER`.
-The run continues through the checkout's own wrapper (`bin/gstack-capy-session`);
-only a checkout with no such wrapper refuses (`gstack: fail wrapper`).
-
-**Fix.** The owner copies `<checkout>/capy/skill/gstack/` over the skill folder
-(on Capy, the user-scope Drive `skills/gstack/`). Agents never write it.
-
-<a id="install-unverified"></a>
-### `INSTALL: fail verdict — <detail>; fix: ... (INSTALL_UNVERIFIED)`
-
-**Meaning.** On a Capy machine (`GSTACK_CAPY=1`, set by the `GSTACK_LAUNCH`
-line), an unattended or spawned workflow starts only with a passing install
-verdict (`<state root>/install-verdicts/<sha256 of the checkout path>.json`,
-named as `GSTACK_INSTALL_VERDICT`) for this checkout, its current HEAD and a
-workflow at least as wide as the one starting: a verdict for `--for autoplan`
-does not cover `qa`'s browser, and a planning-only pins SKIP does not cover a
-workflow that runs the repo's tests. `gstack-skill-start` printed this row and
-`GSTACK_RESULT: skill=<s> status=refused run=-`, exit 3. The same start refuses
-an unattended run whose Bun on PATH is below the supported minimum
-(`INSTALL: fail runtime ... (RUNTIME_BELOW_MINIMUM)`) on any host.
-
-**Fix.** Run the Capy skill installer with `--for <workflow>` on this machine
-and launch with the `GSTACK_LAUNCH` line it prints.
-`GSTACK_ALLOW_UNSUPPORTED_RUNTIME=1` admits anyway (printed as
-`INSTALL_VERDICT: overridden`); record it as a deviation.
-
----
-
-## Browser
-
-<a id="browse-runtime-version-skew"></a>
-### `[browse] this install's browse CLI (<root>, build <hash>) and the gstack checkout's server bundle (<checkout>, build <hash>) are from different builds, so the server was not started. ...`
-
-**Meaning.** On Windows a host runtime root (`~/.codex/skills/gstack` and the
-other env-var hosts) holds a copy of browse with no `node_modules`, so its CLI
-starts the server bundle in the gstack checkout recorded in `.source-path`.
-The checkout was rebuilt (or updated) without refreshing this runtime root, so
-the two builds differ and browse refuses rather than run a mismatched server.
-
-**Fix.** Re-run setup from the checkout named in the message; it rebuilds and
-refreshes every runtime root:
-
-```bash
-cd <checkout> && ./setup
-```
-
-<a id="browse-chain-no-flow"></a>
-### `[browse] chain: no flow to run (stdin was empty)` (or `stdin is a terminal`, `stdin could not be read (EAGAIN)`)
-
-**Meaning.** `browse chain` with no arguments runs the JSON flow piped to it.
-Nothing arrived, so it exits 1 before starting a browser. It used to exit 0 on
-Windows having run nothing.
-
-**Fix.** Pipe the flow, or pass it as an argument:
-
-```bash
-echo '[["goto","https://example.com"],["text"]]' | browse chain
-browse chain 'goto https://example.com | text'
-```
-
-<a id="browse-chromium-path-failed"></a>
-### `Chromium at GSTACK_CHROMIUM_PATH=<path> failed to launch: ...`
-
-**Meaning.** Headless browse and make-pdf now use `GSTACK_CHROMIUM_PATH`
-(NixOS, macOS 13). That binary could not start.
-
-**Fix.** Point `GSTACK_CHROMIUM_PATH` at a working Chromium, or
-`unset GSTACK_CHROMIUM_PATH` to use gstack's bundled one.
-
-<a id="browse-profile-in-use"></a>
-### `Headed Chromium profile <dir> is in use by Chromium PID <pid> (started by PID <ppid>: <name>). ...`
-
-**Meaning.** Headed browse keeps one profile per project
-(`<project>/.gstack/chromium-profile`). A live browser owns this one, and
-browse never kills it. `... is locked by PID <pid> on another host (<host>)`
-means the lock came from another machine through a synced folder.
-
-**Fix.** Close that browser, or `export CHROMIUM_PROFILE=<another dir>`. For the
-other-host case, stop it there, or remove `<dir>/SingletonLock` once you are
-sure nothing uses it.
-
-<a id="browse-profile-per-project"></a>
-### `[browse] Headed browse now keeps a profile per project ...`
-
-**Meaning.** First use copies your logins from `~/.gstack/chromium-profile`
-when no browser is using it; otherwise it starts fresh and prints how to import.
-`browse profiles` lists them, `browse profiles prune --days 30` removes idle ones.
-
-<a id="browse-blocked-address"></a>
-### `Blocked: <host> is a cloud metadata or link-local address` / `... resolves to a cloud metadata or link-local address`
-
-**Meaning.** Browse refuses 169.254.0.0/16 (including container credential
-endpoints), 100.100.100.200, fe80::/10 and fc00::/7 in every numeric spelling,
-including after a redirect or a page-driven navigation. The tab is reset to
-`about:blank` and the command fails. This cannot be overridden.
-
-<a id="browse-forbidden-origin"></a>
-### `forbidden origin` from the sidebar terminal
-
-**Meaning.** The terminal accepts only gstack's extension. A self-built or forked
-extension has a different ID. `BROWSE_EXTENSION_ID` is no longer read.
-
-**Fix.** `gstack-config set browse_extension_id <your 32-letter id>`.
-
-<a id="browse-type-selector-hint"></a>
-### `hint: "<word>" looks like a CSS selector`
-
-**Meaning.** Bare `browse type <text>` types into the focused element. The first
-word looked like a selector, so it was typed as text.
-
-**Fix.** `browse type --selector '<sel>' <text>` (put text that starts with `--`
-after `--`).
-
-<a id="browse-server-node-missing"></a>
-### `server-node.mjs not found. Run bun run build` (Windows)
-
-**Fix.** `cd <gstack checkout> && bun run build`.
-
-<a id="freeze-helpers-out-of-date"></a>
-### `[freeze] Hook helpers out of date (partial upgrade?)`
-
-**Meaning.** `check-freeze.sh` and `hook-extract.sh` come from different gstack versions.
-
-**Fix.** `cd <gstack checkout> && ./setup` (or `/unfreeze`).
-
-<a id="browse-chromium-pid-unrecorded"></a>
-### `[browse] Could not record the Chromium PID (CDP SystemInfo.getProcessInfo: <error>); browse stop cannot reap a surviving Chromium.`
-
-**Meaning.** For a headless Chromium it launched, browse reads the browser's
-process id over CDP so `browse stop` can kill a browser that outlives the
-server. That read failed or took longer than 2 seconds, so this session's
-browser is not recorded. Browsers gstack did not launch are never recorded or
-killed.
-
-**Fix.** After `browse stop`, check for a leftover browser with
-`ps aux | grep -i chrom` and end it with `kill <pid>`.
-
----
-
-## Windows
-
-<a id="windows-smart-app-control"></a>
-### `Windows blocked compiled gstack binaries at launch (Smart App Control or another application-control policy, #2595)` / `bash: .../browse.exe: Permission denied`
-
-**Meaning.** Known issue (#2595, #2124). gstack compiles five binaries on your
-machine with Bun: `browse`, `find-browse`, `design`, `pdf` and
-`gstack-global-discover`. They are unsigned, and a binary built on one machine
-never earns the reputation Smart App Control accepts instead of a signature, so
-Windows 11 with Smart App Control on refuses to start them. Git Bash reports
-that as `Permission denied`, which looks like a file-permission problem but is
-code integrity (PowerShell says `An Application Control policy has blocked this
-file`). setup now runs each binary's `--version` and names the blocked ones and
-the skills that need them: the gstack browser fallback (`/browse`, `/qa`,
-`/qa-only`, `/design-review`, `/canary`, `/benchmark`, `/pair-agent`,
-`/scrape`, `/make-pdf`), the design binary (`/design-consultation`,
-`/design-shotgun`, `/design-html`, `/plan-design-review`) and `/retro global`.
-Every other skill works. `gstack-doctor` shows the same state in its
-`browse bundle` and `binaries` rows. The exact Windows error text has not been
-verified on a Smart App Control machine; setup prints the raw first line beside
-its classification.
-
-**Fix.** There is no per-file allowlist for Smart App Control. Today's options:
-
-- Run gstack inside WSL (`wsl --install`, then install gstack in the Linux
-  distro). WSL runs gstack's Linux build, which Smart App Control does not check.
-- Or turn Smart App Control off in Windows Security > App & browser control >
-  Smart App Control settings. On Windows 11 with the April 2026 update you can
-  turn it back on later without reinstalling Windows; on older builds turning it
-  off is permanent. gstack's binaries stay blocked whenever it is on.
-
-Signed release binaries are the real fix and are tracked in `TODOS.md`. After
-Windows allows the binaries, re-run `./setup`; the message goes away.
-
-**Expected result.** setup prints no "Windows blocked" line, and
-`gstack-doctor` shows `ok` for `browse bundle` and `binaries`.
 
 ---
 
@@ -1518,104 +3192,29 @@ gstack-gbrain-sync --prune-gone-worktrees
 
 ---
 
-## Eval reports and pass-rates
+## iOS QA
 
-These come from the paid eval census reports and `bun run eval:pass-rates`.
-The walkthrough for a red census is [docs/evals/census-red.md](evals/census-red.md).
+<a id="ios-launch-env-invalid"></a>
+### `ios-qa launch: GSTACK_IOS_LAUNCH_ENV ... so the app was not launched (<detail>); fix: ... (IOS_LAUNCH_ENV_INVALID)`
 
-<a id="pass-rates-unknown-flag"></a>
-### `eval:pass-rates: unknown flag <flag>` / `eval:pass-rates: unknown case <id> (not an E2E, judge or paid test file id)`
+**Meaning.** `gstack-ios-qa-daemon` forwards `GSTACK_IOS_LAUNCH_ENV` to
+`xcrun devicectl device process launch --environment-variables` whenever it
+launches the app under test. The value must be a JSON object whose keys are
+environment variable names and whose values are strings, and it may not set a
+`GSTACK_` variable (that namespace belongs to the debug bridge). Anything else
+(invalid JSON, an array, a number value, a `GSTACK_` key) refuses the launch,
+because launching without the variables an env-gated debug bridge needs would
+look like a working app with no bridge. The detail names the key and its type,
+never a value. Added in the release after v1.91.101.0.
 
-**Meaning.** The flag or case id is not recognized. The command exits 2 before
-fetching anything.
+**Fix.** In the shell that starts the daemon (macOS Terminal or Claude Code on
+the Mac with the device):
 
-**Fix.** `bun run eval:pass-rates --help` lists the flags. `--case` takes a
-registry id from `test/helpers/touchfiles-data.ts` or a paid test file path.
+```bash
+export GSTACK_IOS_LAUNCH_ENV='{"DEBUG_BRIDGE":"1"}'
+```
 
-<a id="failure-cause-newer"></a>
-### `unknown failure_cause "<x>" (written by a newer gstack; update this checkout to read it)`
-
-**Meaning.** A trial record names a failure cause this checkout does not know.
-A newer gstack wrote it.
-
-**Fix.** `git pull` (or rebase your branch onto `main`), then rerun the command.
-
-<a id="paid-case-several-owners"></a>
-### `--case <id>: registered by <file>, <file>; it needs exactly one`
-
-**Meaning.** More than one paid test file registers the case, so
-`test-paid-shards.ts --case` cannot pick one file.
-
-**Fix.** Run the red shard's file directly; the report's `after a repair:` line
-prints it: `EVALS=1 EVALS_TIER=<tier> bun test <file>`.
-
-<a id="evidence-too-large"></a>
-### `evidence: <artifact> too large to fetch (<N> MB)`
-
-**Meaning.** The slice artifact holding this red's transcript is over 64 MB, so
-`eval:pass-rates --run` does not download it.
-
-**Fix.** Download it from the run page, or
-`gh api repos/<owner>/<repo>/actions/artifacts/<artifact id>/zip > slice.zip`.
-
-<a id="headroom-alarm"></a>
-### `[headroom] <case> session <key>: max <s> of <s> (<pct>) over <n> sample(s), above the 85% cap. Cut work in the skill or fixture; budgets are never raised ...`
-
-**Meaning.** `eval:pass-rates --gate` (the weekly report) found a case whose
-slowest session used more than 85% of the timeout it armed. It is one timeout
-away from a red.
-
-**Fix.** Cut work in the skill or fixture. Budgets are never raised. Check the
-case with `bun run eval:pass-rates --headroom --case <id>`.
-
-<a id="cost-unknown"></a>
-### `cost unknown (no billing captured for any of <N> trial(s))` / `cost $<x> known + <N> of <M> trial(s) cost unknown`
-
-**Meaning.** PTY and Codex sessions record no billing, so their cost is
-unknown. Only the known sum is shown.
-
-**Fix.** None needed; this is informational.
-
-<a id="cause-provider-stall"></a>
-### `· cause provider_stall: no stream event for <N>s ...`
-
-**Meaning.** The session streamed partial messages, then received no event of
-any kind for at least 120 seconds while a model request was in flight and no
-tool, permission prompt, hook or subagent was outstanding. Under EVAL_POLICY v1
-it is still a failed trial.
-
-**Fix.** Inspect it with `bun run eval:pass-rates --run <run id> --case <id>`.
-A paid rerun happens only after a repair.
-
-<a id="overlay-wrong-answer"></a>
-### Overlay record with `taskCorrect: false` and `answerError` (contract v4)
-
-**Meaning.** The trial completed with a wrong answer. Under overlay contract v4
-that is a valid measurement in the comparison; only an overlay-ON wrong answer
-fails the case.
-
-**Fix.** Read `answerError` in the trial JSON. No rerun is needed.
-
-<a id="detector-corpora-stale"></a>
-### `[detector-corpora] <N> stale entries (refresh from a current census when one fails)`
-
-**Meaning.** Some replay-corpus entries came from an older input series of
-their case. This is informational; the corpus still replays them.
-
-**Fix.** When that case goes red in a census, add the new capture to its corpus
-and check it with `bun test test/detector-corpus-<case>.test.ts`.
-
-<a id="auq-substance-panel"></a>
-### `recommendation substance median <x> < 4 over samples [<a>,<b>,<c>] (boilerplate/weak)`
-
-**Meaning.** The auq-matrix case scores each captured question's recommendation
-with a 3-sample judge panel; fewer than 2 of the 3 samples reached 4, so their
-median was below 4.
-
-**Fix.** Read the logged samples and the captured question. A fix goes in the
-skill text, followed by one diagnostic run of auq-matrix.
-
----
+or `unset GSTACK_IOS_LAUNCH_ENV`, then restart `gstack-ios-qa-daemon`.
 
 ## Push guard (redaction)
 
@@ -1630,6 +3229,34 @@ up deployed, so it still blocks.
 config, or read the URL from an env var. If the credential is real, rotate it.
 Bypass once: `GSTACK_REDACT_PREPUSH=skip git push`.
 If the URL is a reviewed, public dev-only value, list it in
+[`.gstack-redact-allowlist`](#redact-allowlist).
+
+<a id="redact-basic-auth-reserved-host"></a>
+### `creds.basic_auth_url` HIGH on a test URL whose host is `localhost`, an IP or a made-up name
+
+**Meaning.** A password in an `http://` or `https://` URL is exempt only when
+the host is a name RFC 2606 and RFC 6761 reserve for documentation and
+testing (`example`, `example.com`,
+`example.net`, `example.org` and their subdomains, `*.test`, `*.invalid`,
+any case, optional port), or when the URL is the literal documentation form
+`user:pass@host` (optionally `:port`). `localhost`, `*.localhost`, IP
+addresses and every other name still block, because local and staging
+passwords are often real. A URL with a second `@` or a `\` after the host
+also blocks: a parser can send it to a different host than the one it names.
+So does a `\`, `?` or `#` in the user or password, and a host followed by a
+tab or a line break and more host text. After a closing quote, the URL counts
+as finished only before `,` `;` `:`, a closing bracket, a space and a word, a
+line comment or the end of the line; anything else (`+`, `.replace(...)`, a
+second literal, a block comment) may join it to more text, so it blocks
+(#4909). A bare URL in a `.env` or YAML file ends at the line break. An exempt URL is still reported, as the LOW finding
+`creds.basic_auth_url_reserved_host`, so output that gstack masks finding by
+finding (telemetry error text, published PR text) keeps masking it; LOW
+findings never block a push or pregate.
+
+**Fix.** Put fake credentials in fixtures on a reserved host, for example
+`proxy.example:8080` or `svc.test`. If the credential is real, rotate it.
+A reviewed fixture that must use another host goes in the policy's
+`allowlist` ([docs/pregate.md](pregate.md#allowlist)) or in
 [`.gstack-redact-allowlist`](#redact-allowlist).
 
 <a id="redact-allowlist"></a>
@@ -1651,10 +3278,224 @@ entry that no longer applies; rotate a credential that is real.
 <a id="redact-version-as-ip"></a>
 ### `pii.ip_public` MEDIUM on a four-part version number
 
-**Meaning.** The line does not declare the value as a version.
+**Meaning.** The line does not declare the value as a version. When the
+text goes through `gstack-post` from inside the repository, four-part versions
+equal to the root `VERSION` or to a `## [x.y.z.w]` / `## vx.y.z.w` CHANGELOG.md heading are
+exempt wherever they appear, so there the finding means the quad is not a
+release of this repository (or the post ran outside the checkout).
 
 **Fix.** Write it as `version: 1.2.3.4`, `"version": "..."` or `v1.2.3.4`.
-MEDIUM findings do not block pushes.
+A gstack release named right after `gstack` (`gstack 1.94.4.0`, the install
+check's `gstack: ok 1.94.4.0 for=ship`) is exempt too, but only for majors 0 to 2.
+So is a quad a few quotes, brackets, arrows or spaces (or the word `to`) from a
+`VERSION` file name or path, or from a three-part version, on the same line
+(`path.join(dir, "VERSION"), "1.98.0.0\n"`, `echo 1.98.0.0 > VERSION`,
+`v1.97.2 to 1.98.0.0`), and a `VERSION` file that holds only the quad (GST-2047).
+Any other word between them, or another quad as the only neighbour, keeps the
+finding. MEDIUM findings do not block pushes.
+
+<a id="redact-run-id-as-phone"></a>
+### `pii.phone.e164` MEDIUM on a receipt token or a GitHub Actions run id
+
+**Meaning.** An all-digit identifier reads as a phone number: a 12-hex receipt
+sha that happens to be all digits (a `tree`, `head`, `gated_tree` or
+`predecessor` value), or an 11-digit GitHub Actions run id written somewhere
+`gstack-post` cannot tell from a number. `gstack-post` allowlists only the
+exact tokens it finds in these positions:
+
+- a 12-digit value right after `tree`, `gated_tree`, `head` or `predecessor`
+  with `=` or a space (`tree=704992822996`, `tree 704992822996`);
+- an all-digit sha right after `review_loop_grant` or `review_loop_exception`
+  with a space, `=` or `:` (`review_loop_grant 367120488513`), so the owner's
+  grant records through `gstack-approvals add`. The scanner itself exempts it
+  (`isReviewLoopSha` in `lib/redact-patterns.ts`), and only that position
+  counts: the same digits elsewhere, or a number with a `+`, spaces or dashes
+  after the token, still report;
+- an 11-digit id inside an `/actions/runs/<id>` URL or as that link's text;
+- any id inside an `actions/runs/<id>` path, with or without a host, when
+  `actions/runs/` starts the line or follows whitespace, `/`, `(`, `[`,
+  `<` or a quote (`see actions/runs/41629861820`; `sales-actions/runs/…`
+  is not one), and every 11- or 12-digit id of a `runs=<id>/<attempt>` list
+  a CI carry or run clear prints (`runs=41629861819/1,41629861820/2`;
+  `run=` too). The scanner itself exempts both (`isCiRunIdentifier`), and
+  only that shape counts: each id needs its `/<attempt>` of one to three
+  digits, so `runs=4155550123`, `runs=4155550123/1`,
+  `runs=+14155550123/1` and a phone number elsewhere on the line still
+  report (GST-1227);
+- an 11-digit id right after a run word on the same line, with an optional
+  `:`, `#` or `=` between: `run`, `runs`, `screen`, `screens`, `gate`,
+  `gates`, `backstop`, `bisect`, `rerun`, `dispatched`, `dispatch`,
+  `failed`, `passed` (`failed 40269992077 | rerun passed 40287239206`,
+  `gate 40323989742`, `run #19368712345`); a generic word such as `id`,
+  `job`, `attempt` or `workflow` exempts nothing. This position is exempt in
+  the scanner itself (`isCiRunIdentifier` in `lib/redact-patterns.ts`), so
+  `gstack-approvals add`, `gstack-decision-trail` and the pregate secrets
+  check accept it too, not only `gstack-post`. A national number written
+  without its `+` right after a run word reads as a run id there; that is the
+  accepted residual of the ruling that a run id is not a phone number;
+- an 11-digit id that is the whole value of a key or assignment named by a
+  camelCase run identifier (`runId: <id>`, `RunGithubID: <id>`,
+  `workflowRunID = <id>`, `lastRun := <id>`), or an argument of a call whose
+  name ends in `Run` plus `Id`, `Detection`, `Status`, `Result`, `Attempt`,
+  `Log`, `Job` or `Artifact` after only plain identifier arguments
+  (`resolveRunDetection(t, db, d, <id>, ...)`). The scanner itself exempts it
+  (`isCiRunIdentifier`). A plain `"run": <n>` key, `runner` or `brunId`, an
+  id with more text after it in the same value, and any line with a phone word
+  (`phone`, `tel`, `mobile`, `cell`, `contact`, `call`, …) within 80
+  characters of the id still report (#4861);
+- a digits-only GitHub comment, review, or timeline-event id at the end of a
+  `github.com` URL fragment (`https://github.com/<owner>/<repo>/issues/<n>#issuecomment-<id>`,
+  `/pull/<n>#pullrequestreview-<id>`, `/commit/<sha>#commitcomment-<id>`,
+  `/discussions/<n>#discussioncomment-<id>`, `#event-<id>`, `#issue-<id>`,
+  `#ref-issue-<id>`, `#ref-pullrequest-<id>`), or wherever a GitHub comment
+  anchor in `OWNER_REF` shape appears (such as `gstack-approvals rule
+  --owner-ref`: `<CODE>:issuecomment-<id>`, `<CODE>:pullrequestreview-<id>`,
+  `<CODE>:commitcomment-<id>`, `<CODE>:discussioncomment-<id>`). The scanner
+  itself exempts both
+  (`isGithubCommentIdentifier` in `lib/redact-patterns.ts`). Any `+`,
+  separator, trailing continuation (`#issuecomment-1234567890-14155552671`),
+  bare fragment outside a `github.com` URL, non-GitHub host, or phone number
+  elsewhere on the same line still reports (#5233);
+- every 11-digit id chained after an allowlisted one through `, `, ` and `,
+  ` & `, ` or ` or ` / `, optionally with a `(#1234)` between
+  (`screen 40269992077 (#3434) and 40275443393 (#3453)`);
+- a run id in a ship receipt's run-id fields (`ci_carried[].run`,
+  `flaky_exception[].runs`, `issues.flakes[].run`) inside a
+  `gstack-ship-receipt` block the receipt writer rendered: the block must
+  close, pass the receipt schema and match `renderReceiptBlock`'s output byte
+  for byte. Only those values count, and only when they are run ids (11 to 20
+  digits, with an optional `/attempt`), so the same number in prose, beside
+  the block, under any other key, a run-id field holding other text or a
+  10-digit number, or a hand-written, schema-invalid or malformed block still
+  reports (GST-2047).
+- inside that same writer-rendered block, the `run` value when it is a
+  session id `gstack-skill-start` minted (`<pid>-<epoch>-<8 hex>`, for example
+  `1234567-1794900000-0a1b2c3d`), and the 12-hex shas in the `pregate` value
+  (`@<tree> (<n> checks, current for <head>)`) and the `requires_remote`
+  values (`heads=`, `tree=`) (#4480);
+- in a closed `gstack-receipt-runs` block (the earlier /gstack-ship runs listed
+  under the receipt) that opens outside any other fenced code block, the
+  top-level `run` value of a line whose JSON matches its `JSON.stringify`
+  rendering byte for byte, with a 40-hex `head` and a `run` shaped like that
+  session id (#4725). A phone number in another field of the same line, a
+  `run` of any other shape, a session id under another key, a spaced or
+  reordered line, and a block inside another fence or left open still
+  report. About 1 in 10 session ids also passes the card-number checksum, so
+  this `run` value and the receipt's session-id `run` above also skip
+  `pii.cc`, but only when the whole card-shaped digit run lies inside the
+  value; a card number in another field, or as a `run` of any other shape,
+  still asks;
+- on a line outside any fenced code block that opens with `SHIP_RECEIPT:`,
+  `CI_CARRY:`, `PREGATE:` or `READY_RECEIPT:` (bare, after `- `, `* ` or
+  `> `, or after a backtick), the
+  12-hex sha list after `heads=`, `head=`, `tree=`, `gated_tree=`,
+  `predecessor=`, `carried_from=` or `base_red=`, the run id of each
+  `ci_carried=<lane>:<run>/<attempt>` item, and the shas of the pregate
+  shape above (#4480). The same value on a line without that prefix, on a
+  receipt-prefixed line inside a hand-written or non-receipt code block, or a
+  phone number elsewhere on a receipt line still reports.
+- in a rendered `## Approvals` table (the header, its rule line and the
+  closing `Source: gstack-approvals record for …` footer `render` writes),
+  the `stop=` run id of a row whose Covers cell is a whole fix-check round
+  grant scope (GST-3246). The same digits in another cell, in prose or in a
+  table without that footer still report.
+
+A bare 11-digit number with none of that context, a 10-digit national number
+and an E.164 `+14155551234` still report, so the finding means the id stands
+without a run word (`the id is 40269992077`, `40269992077 failed`) or follows
+a word that is not one (`see 40323989742`).
+
+Separately, the scanner skips a bare number that is exactly a power of two
+from 2^30 through 2^49, one less than such a power, or one of eleven 32-bit
+hash and PRNG constants (Knuth's multiplicative hash, the golden-ratio
+constant, the glibc and Numerical Recipes LCGs, FNV-1a, MurmurHash2 and 3, the
+MT19937 seeder and the largest 32-bit prime; `isNumericConstant` in
+`lib/redact-patterns.ts`). Only the exact digits with no separator are exempt:
+the same digits with a `+`, spaces, dashes, dots or parentheses still report.
+
+**Fix.** Write the id next to a run word (`run 40269992077`) or as an
+`/actions/runs/` link. For anything else, rerun with `--confirm <token>`
+using the `TOKEN:` line the refusal printed; MEDIUM findings do not block
+pushes.
+
+<a id="host-publish"></a>
+### Host publish
+
+**Meaning.** A `HOST_PUBLISH:` line means nothing was sent through gh. On Capy (`GSTACK_CAPY=1`) the machine's `gh` is signed in as the owner's own GitHub
+account, so gstack never writes to GitHub through it there (GST-3183). `gstack-post` (every write
+op) and `gstack-ship-receipt stub`, `stop`, `claim` and `carry` with `--pr` run all their checks as
+before, then write the exact title and body they would have sent to
+a new private directory `<state root>/publish/<op>-<target>-<random>/<part>.md` (mode 0600, so one
+hand-off never overwrites another still waiting to be published) and print one line:
+`HOST_PUBLISH: <op> <target> repo=<owner/name> [host=<host>] [to=<comment id>] [base=<branch>] [head=<branch>] [draft] body-file=<path> [title-file=<path>] (...)`,
+which names everything gh would have worked out from the checkout: `repo=` always (read with `gh repo view
+--json nameWithOwner,url`, so a fork checkout's `gh repo set-default` or `GH_REPO` is honoured as gh's write
+would have; `gstack-post` on GitLab uses the origin remote), `host=` when it is not
+github.com, a reply's comment, and a new PR's base, head (the current branch when `--head` is not passed) and draft
+state. Nothing reached GitHub yet. When the repository cannot be resolved the command refuses and prints no line,
+because a hand-off without one would land on whatever repository the host tool defaults to.
+`gstack-release-stamp open` does the same for a new release PR (`pr-create`) after it pushes `release/<version>`.
+/gstack-ship's test-failure triage prints no `HOST_PUBLISH:` line: on Capy it keeps its issue title and body files,
+prints where they are and runs no `gh issue create`.
+
+**Fix.** Publish the named files with the host's PR tool before the next gstack step, always passing `repo=`
+(Capy's `repo` argument) so a multi-repo or fork thread edits the right pull request; a `host=` the host tool
+cannot reach goes to whoever owns the work. Use `pr-body` and
+`pr-title` with Capy's `tools.pr.edit`, `pr-comment` and `reply` with `tools.pr.comment`, `pr-create`
+with `tools.pr.create`. Capy has no GitHub issue tool, so an `issue-create` or an `issue-comment` on an
+issue goes to whoever owns the work. Never run the `gh` write yourself.
+
+<a id="gstack-post-pr-body-merge"></a>
+### `gstack-post pr-body` kept sections the body file did not contain
+
+**Meaning.** `pr-body` merges the file into the PR's current body by `## `
+section instead of overwriting it: a section in the file replaces the
+same-titled section (title compared case-insensitively), the
+````gstack-ship-receipt```` block is a section of its own so a receipt
+rewrite replaces only the receipt, sections the file does not rewrite stay in
+place, and new sections are appended after them. The text above the first
+`## ` heading belongs to the file when the file is a full post: a
+receipt block above its first `## ` section, as /gstack-ship composes it. Then any
+lines between the current receipt and the first heading are replaced by the
+file's own text under its receipt, or dropped when the file has none. The
+opening text above the first receipt or heading (a paragraph, a bot's badge
+such as `<!-- capy-badge:start -->…<!-- capy-badge:end -->`, or the whole
+body when it has no `## ` heading) is kept byte for byte, and a new receipt
+lands right under it; only opening lines the file brings of its own replace
+it (GST-1227). A Capy badge that ends the body after its first receipt or
+heading (`<!-- capy-badge:start -->` through `<!-- capy-badge:end -->`, outside
+a code fence, with only blank lines after it) is a piece of its own: it stays
+at the end when the section above it is rewritten, new sections go above it,
+and a badge only the file brings goes last, once. Every other marker block, a
+badge with text after it and an unclosed badge marker stay inside the section
+they sit in. A partial post (`## ` sections
+with no receipt above them, such as a lane posting `## Screenshots`) and a
+file with no `## ` section (a receipt-only or text-only post) leave that text alone, so a human
+intro or a `Review-loop exception:` line under the receipt survives. One stderr line names what was replaced, kept, added
+and dropped, a dropped piece with its first line, or with that line withheld
+when the redaction scan flags it (`gstack-post: pr-body merged
+by section: replaced ship receipt, What changed; kept leading text, Why;
+added Tests; dropped trailing text ("Old note under the receipt")`). A body
+file holding only its first section therefore no longer wipes the rest of the
+PR, and a stale note no longer sits under a fresh receipt. To retire an old
+intro, post the whole body with `--replace` or bring new opening lines.
+The redaction scan runs on the merged bytes, so a MEDIUM or HIGH finding can
+come from a kept section; the `RULE:` line's `LINE:` is in the merged text.
+When the current body cannot be read (`gh pr view --json body` fails) nothing
+is posted, exit 3. When the current body holds a title the file rewrites more
+than once (an earlier description pasted below a `---` under the new one, as
+on gstack-evals#19), the file's section matches no single copy, so nothing is
+posted, exit 64: `gstack-post: the PR's current body holds "What changed" more
+than once, so the file's copy matches no single section; nothing was posted.
+Rerun with --replace and the whole body`. Merging would replace one copy and
+keep the stale other beside it.
+
+**Fix.** Nothing, when the kept sections are wanted. To overwrite the whole
+body with the file, rerun with `--replace`. To drop a section, post the body
+with `--replace` or edit it on the host. For the duplicate-title refusal, write
+the whole body you want (keep the earlier description under a title of its own,
+such as `## Original description`, if it should stay) and post it with
+`--replace`.
 
 <a id="redact-prepush-email"></a>
 ### `MEDIUM  pii.email  <file>:<line>` from the pre-push hook
@@ -1669,1073 +3510,1080 @@ An address only another remote knows still reports. If the hook also printed
 `existing-email suppression was limited for this push`, it could not read the
 history in 5 seconds, so known authors may be listed too.
 
+A filename with an `@` in the package@version style is not an address and
+never reports: the part after the `@` is a version or tag (one dotless label
+or a dotted version, never a domain name) followed by file extensions no
+top-level domain uses, or a dotted all-digit version followed by
+an extension that doubles as a top-level domain (`looksLikeAtFilename` in
+`lib/redact-patterns.ts`). A file named after a real address, an address at an
+all-digit domain and an address whose top-level domain doubles as a file
+extension still report.
+
 **Fix.** Remove the address, or allow it for this repo:
 `git config --add gstack.redact.allowEmail <address>`. If it is your own
 address, check `git config user.email`. The allowlist only covers `pii.email`;
 it never lets a HIGH finding through.
 
-## Unattended runs and artifacts
+## Agent harnesses (gstack-harness)
 
-Workflow commands (`gstack-artifact`, `gstack-gate`, `gstack-autoplan-timing`,
-`gstack-review-log --findings`) end each error line with a code in
-parentheses, for example `(ARTIFACT_STALE)`. The codes and anchors come from
-`lib/result-codes.ts`; grep the code, not the prose. Every such command shares
-one exit table: `0` ok, `1` fail, `2` usage, `3` refused or needs a flag. The
-artifact contract itself is in [docs/unattended.md](unattended.md).
+`bin/gstack-harness` registers gstack's skills with the agent harness gstack is installed into (OpenClaw, Hermes, a Dot, any other; QM is not available yet) and records every file it writes in `$GSTACK_STATE_ROOT/harness/<id>.ledger`. Each error line ends with its code and a link here. Per-harness install, verify and uninstall steps: [docs/hosts.md](hosts.md#agent-harnesses).
 
-<a id="artifact-invalid-json"></a>
-### `ARTIFACT_INVALID_JSON`
+<a id="harness-unknown-target"></a>
+### `gstack-harness: unknown harness "<name>"` (HARNESS_UNKNOWN_TARGET)
 
-**Meaning.** `run.json`, `timing.json` or another JSON artifact did not parse.
+The name is not one of openclaw, hermes, dots, generic, qm, muse or grok. For a harness gstack does not know, use `generic` with `--skills-dir` or `--context`, or `--print` to get the router and block to paste in.
 
-**Fix.** Regenerate the run with the tool that writes it. A manifest is never
-hand-edited; a partial write means the writer was interrupted.
+<a id="harness-no-destination"></a>
+### `gstack-harness: <harness> has no default skills folder` (HARNESS_NO_DESTINATION)
 
-<a id="artifact-unsupported-version"></a>
-### `ARTIFACT_UNSUPPORTED_VERSION`
+`generic` has no default location, and gstack never guesses at your context files. Pass `--skills-dir <dir>` (an Agent Skills folder the harness reads) or `--context <file>` (a file it loads every session), or `--print` to write nothing.
 
-**Meaning.** The artifact's `schema_version` is one this gstack does not read
-(`gstack-artifact schema <name>` prints the versions it validates).
+<a id="harness-mode-unsupported"></a>
+### `gstack-harness: Hermes does not support --skills router` (HARNESS_MODE_UNSUPPORTED)
 
-**Fix.** Upgrade the consumer (`/gstack-upgrade`) or regenerate the run with
-this gstack.
+Hermes lists in its skills index only the skills registered as folders in its skills tree, so a router would leave every other gstack skill out of the listing the model chooses from (Hermes's `skill_view` can still load an unlisted skill by name, but nothing tells the model it exists). Drop `--skills` to take the harness's default (Hermes: all; OpenClaw: hybrid; dots and generic: router). OpenClaw takes router, hybrid or all.
 
-<a id="artifact-schema"></a>
-### `ARTIFACT_SCHEMA`
+<a id="harness-unsafe-destination"></a>
+### `gstack-harness: refusing to write into <dir>: <why>` (HARNESS_UNSAFE_DESTINATION)
 
-**Meaning.** A required field is missing, has the wrong type, or holds a value
-outside its enum. The message names the file, row and field.
+The destination is your home folder, the filesystem root, inside the gstack checkout, a symlink (or holds one where gstack's own folders were), or a path with a tab or newline. Nothing was written. Pick the harness's own skills folder, for example `--skills-dir ~/.openclaw/skills`.
 
-**Fix.** Compare the row with `gstack-artifact schema <name>` and regenerate it.
+<a id="harness-unowned-entry"></a>
+### `gstack-harness: <path> already exists and gstack did not write it` / `a skill named <name> already exists at <path>` (HARNESS_UNOWNED_ENTRY)
 
-<a id="artifact-missing"></a>
-### `ARTIFACT_MISSING`
+gstack only replaces files its ledger says it wrote. A folder or a skill with the same name is yours (or another tool's), and harnesses resolve skills by name, so gstack stops instead of shadowing it. Rename or move that entry, then register again.
 
-**Meaning.** `run.json` names an artifact that is not in the run directory.
+The same code stops `register <harness> --context <file>` when the file holds a `<!-- gstack:begin harness-routing -->` or `<!-- gstack:end harness-routing -->` line without exactly one partner, or a gstack block someone edited. Delete those marker lines (and the lines between them, once you have kept what you want), then register again.
 
-**Fix.** Copy the whole run directory, not single files. If the file was never
-written, rerun the phase that writes it.
+<a id="harness-context-refused"></a>
+### `gstack-harness: refusing to write the gstack block into <file>: <why>` (HARNESS_CONTEXT_REFUSED)
 
-<a id="artifact-stale"></a>
-### `ARTIFACT_STALE`
+`--context` writes the routing block only into a file you name, and two kinds of file are refused before anything is written. `SOUL.md` (in any letter case) is the harness's identity file (Hermes and OpenClaw both load it every session), and gstack never edits it. For Hermes, a new `.hermes.md`, `HERMES.md`, `AGENTS.override.md`, `AGENTS.md` or `CLAUDE.md` that would outrank a rules file Hermes loads now is refused too: Hermes loads one project context type, first match wins (`.hermes.md`/`HERMES.md`, then the `AGENTS.md` chain, then `CLAUDE.md`, then `.cursorrules`), takes the first name it finds in a folder (`.hermes.md` before `HERMES.md`, `AGENTS.override.md` before `AGENTS.md`), and takes the nearest `.hermes.md`/`HERMES.md` walking up to the git root, so creating it would hide those rules. Name the file Hermes already loads instead (the error names it), or a file in `$HERMES_HOME` for every session.
 
-**Meaning.** The file's bytes no longer hash to the value `run.json` recorded,
-so the manifest does not describe this file.
+<a id="harness-render-failed"></a>
+### `gstack-harness: could not render <harness> skills: ...` (HARNESS_RENDER_FAILED)
 
-**Fix.** Treat the run as partially rewritten. Regenerate it, or re-bind the
-file through the tool that wrote it so the manifest is updated with it.
+The harness's skills are rendered from this checkout with `scripts/gen-skill-docs.ts`. Run `bun install` in the checkout and register again; the last lines of the generator's output are in the message.
 
-<a id="artifact-path-escape"></a>
-### `ARTIFACT_PATH_ESCAPE`
+<a id="harness-budget-exceeded"></a>
+### `gstack-harness: router description is <n> bytes` / `context block is <n> bytes` (HARNESS_BUDGET_EXCEEDED)
 
-**Meaning.** An artifact path resolves outside the run directory: a `..`
-segment, an absolute path, or a symlink that points elsewhere.
+The router's description (at most 300 bytes) and the context block (at most 600 bytes) go into every session, so gstack refuses to grow them. This is a gstack bug: report it with the byte count.
 
-**Fix.** Keep every artifact inside the run directory under a plain relative
-name. A run directory is copied as one unit; nothing outside it is part of
-the contract.
+<a id="harness-not-registered"></a>
+### `gstack-harness: no registration named "<name>"` (HARNESS_NOT_REGISTERED)
 
-<a id="artifact-malformed-jsonl"></a>
-### `ARTIFACT_MALFORMED_JSONL`
+There is no ledger for that harness or id under `$GSTACK_STATE_ROOT/harness`. `gstack-harness status` lists every registration on this machine with its id.
 
-**Meaning.** A JSONL artifact has a line, usually the last, that is not one
-JSON object. The writer was interrupted mid-append.
+<a id="harness-hook-unsupported"></a>
+### `gstack-harness: <harness> has no start hook` / `the start hook goes into the <harness> profile <dir>, and this registration uses another skills folder` (HARNESS_HOOK_UNSUPPORTED)
 
-**Fix.** Rerun the phase that writes the file. Do not trim the line by hand;
-the row it held is lost either way, and the manifest hash would change.
+The [start hook](hosts.md#start-hook) exists for OpenClaw and Hermes only, and it goes into the harness profile's own plugin folder, the one the harness scans. A registration with `--skills-dir` somewhere else has no profile gstack can trust, and with `OPENCLAW_CONFIG_PATH` naming another config OpenClaw reads settings outside the profile, where gstack's settings change would not land, so `--start-hook` is refused and nothing is written. `OPENCLAW_CONFIG_PATH` naming the profile's own `openclaw.json` (compared after resolving symlinks) is not refused. Register without `--skills-dir` (set `OPENCLAW_STATE_DIR` or `HERMES_HOME` to pick the profile), unset `OPENCLAW_CONFIG_PATH` or point it at the profile's own `openclaw.json`, or drop `--start-hook`. When the choice comes from `GSTACK_HARNESS_START_HOOK` or `harness_start_hook` instead of the flag, the registration gets no hook, and `gstack-harness register` and `./setup --host` exit 4 with the reason (`HARNESS_HOOK_INACTIVE`, `start hook is off`); refreshes only print it.
 
-<a id="artifact-duplicate-id"></a>
-### `ARTIFACT_DUPLICATE_ID`
+<a id="harness-hook-choice-invalid"></a>
+### `gstack-harness: GSTACK_HARNESS_START_HOOK="<value>" is not on or off` (HARNESS_HOOK_CHOICE_INVALID)
 
-**Meaning.** Two rows in one file share an id.
+The start hook switch takes `on` or `off` (`GSTACK_HARNESS_START_HOOK` also takes `1` or `0`). Nothing was registered. Fix the value, or unset it so each registration keeps its saved choice.
 
-**Fix.** Ids are run-bound (`<run>-...`) and unique per file. Regenerate the
-rows with the tool that assigns them.
+<a id="harness-hook-owned-elsewhere"></a>
+### `gstack-harness: a gstack-start plugin already exists at <dir> and this registration did not write it` (HARNESS_HOOK_OWNED_ELSEWHERE)
 
-<a id="artifact-unbound-id"></a>
-### `ARTIFACT_UNBOUND_ID`
+Each harness profile has one start hook, owned by the gstack registration that wrote it, so that removing one install can never take another install's hook away. This folder is not in this registration's ledger: another gstack checkout or state root wrote it, or someone made it by hand. Nothing was written. Run `gstack-harness register <harness> --no-start-hook` from the gstack install that wrote it (its `gstack-harness status` shows the hook), or move the folder aside, then register again.
 
-**Meaning.** A row id does not start with the run id in `run.json`, so it
-could belong to another run.
+<a id="harness-hook-inactive"></a>
+### `gstack-harness: <harness> start hook is written: <why>. Turn it on: <command>` (HARNESS_HOOK_INACTIVE, exit 4)
 
-**Fix.** Regenerate the row with this run's id.
+The skills are registered and the start hook's files are in place, but the hook is not active in the harness. gstack turns the hook on through the harness's own CLI and then reads it back, so this means the harness has no config yet (`no OpenClaw config at <path> yet` or `no Hermes config at <path> yet`: run `openclaw onboard` or `hermes setup` first, then `gstack-harness refresh`; gstack runs no harness command until then, because the CLI would create a config holding only gstack's plugin setting), the CLI was not on `PATH`, one of its commands failed or timed out (the message quotes its last output), or the harness's settings block the plugin: OpenClaw's `plugins.allow` set without `gstack-start`, `gstack-start` in `plugins.deny`, or `hooks.allowPromptInjection: false`. gstack never edits your allow or deny lists. Run the printed command, then `gstack-harness status`; `--start-hook` again retries the whole step. `./setup --host` exits 4 for the same reason. Refreshes and upgrades retry on their own without failing, and stop once you disable the plugin in the harness.
 
-<a id="artifact-dangling-ref"></a>
-### `ARTIFACT_DANGLING_REF`
+The same code with `start hook is off: <why>` means you asked for the hook through `GSTACK_HARNESS_START_HOOK` or `harness_start_hook` but this registration cannot take it (a custom `--skills-dir`, `OPENCLAW_CONFIG_PATH` naming another config, or an unsafe plugin folder); the message names the fix.
 
-**Meaning.** A task's `findings`, `blocked_by` or `depends_on`, or a decision's
-reference, names an id no artifact in this run defines.
+<a id="harness-qm-credentials"></a>
+### `gstack-harness: no QM admin credential in the environment` / `... needs --yes` (HARNESS_QM_CREDENTIALS)
 
-**Fix.** Write the referenced finding, decision or task first, or drop the
-reference. A `depends_on` entry may also name a `pr` label that another task
-in the file carries.
+Registering gstack in QM publishes an org skill pack, so it needs an org admin's credential and an explicit `--yes`. Set `GSTACK_QM_URL` and `GSTACK_QM_ADMIN_TOKEN` (or `GSTACK_QM_SIGNING_SECRET` with `GSTACK_QM_ADMIN_ACTOR`) in the environment and run `gstack-harness register qm --yes`. gstack never prompts for, prints or stores the credential; the message shows the exact request instead. With the credential set, registration still stops at the next check: QM cannot import gstack yet ([HARNESS_QM_PACK_TOO_LARGE](#harness-qm-pack-too-large)).
 
-<a id="artifact-dependency-cycle"></a>
-### `ARTIFACT_DEPENDENCY_CYCLE`
+<a id="harness-qm-api"></a>
+### `gstack-harness: <METHOD> /v1/admin/skill-packs... returned HTTP <code>` / `... failed: timed out after 60 s` (HARNESS_QM_API)
 
-**Meaning.** Tasks depend on each other in a cycle, so no lane could start.
+QM's admin API refused or did not answer. gstack lists packs before it creates one and retries once, so rerunning never makes a second pack. Check the URL is QM core and the credential is an org admin; `gstack-harness status` shows whether a pack id was recorded.
 
-**Fix.** Break the cycle in `depends_on`. The message lists the ids on it.
+<a id="harness-qm-pack-too-large"></a>
+### `gstack-harness: gstack at <sha> is <n> MiB in <n> files; nothing was sent to QM` / `QM refused the pack: pack exceeds max bytes (33554432)` (HARNESS_QM_PACK_TOO_LARGE)
 
-<a id="artifact-count-mismatch"></a>
-### `ARTIFACT_COUNT_MISMATCH`
+QM registration does not work yet. QM's skill-pack import clones the whole repository and reads every file before it picks the skills, and by default it refuses a pack over 32 MiB or 5,000 files. The gstack repository is larger (about 73 MiB in 4,300 files), so gstack checks the size first and sends nothing. When QM itself refuses (a QM with other limits), the pack it created stays in the org without skills: `gstack-harness unregister qm --remote` archives it. Meanwhile, give a QM agent gstack by pasting the output of `gstack-harness register generic --print` into its instructions.
 
-**Meaning.** A `counts` value in `run.json` disagrees with the rows in the file
-it summarizes (for example `counts.findings: 65` beside 64 rows).
+## Module loadouts (gstack-modules)
 
-**Fix.** Regenerate `run.json` after the last row was written. A count never
-replaces the file; the hash and the rows are the record.
+These codes come from `bin/gstack-modules` and `gen-skill-docs --loadout/--modules` (guide: [loadouts.md](loadouts.md)). Each one exits 2 before anything is written, and none falls back to the `full` loadout: an eval arm that silently rendered `full` would measure the control. The exceptions are the install-time notices `LOADOUT_INVALID_MODEL`, `LOADOUT_MISMATCH` and `LOADOUT_FALLBACK` (from `bin/gstack-modules install`, the Capy installer and `gstack-skill-start`): an install never fails on them and serves `full` instead.
 
-<a id="artifact-run-interrupted"></a>
-### `ARTIFACT_RUN_INTERRUPTED`
+<a id="loadouts-invalid"></a>
+### `LOADOUTS_INVALID: modules/loadouts.json …`
 
-**Meaning.** `run.json.status` is not terminal, or a voice is still
-`running`/`pending`. The artifacts describe an unfinished run.
+**Meaning.** `modules/loadouts.json` is unreadable, or names a module, base loadout, rung or default that does not exist, excludes a pinned module, or maps one model id to two rungs. **Fix.** Correct the named entries, then run `bin/gstack-modules validate` until it prints `LOADOUTS: ok`; `git checkout -- modules/loadouts.json` restores the committed file.
 
-**Fix.** Resume it (`gstack-autoplan resume --out <dir>`, PR B-runner) or
-consume the artifacts as partial and say so.
+<a id="loadout-unknown"></a>
+### `LOADOUT_UNKNOWN: "<name>" is not a loadout (valid: …)`
 
-<a id="artifact-reviewer-missing"></a>
-### `ARTIFACT_REVIEWER_MISSING`
+**Meaning.** `--loadout` or the first token of `--modules` names no loadout in `modules/loadouts.json`. **Fix.** Use a name from the `valid:` list (`bin/gstack-modules list` prints them); `full` is always present.
 
-**Meaning.** A phase in `required_phases` is absent from `phases`, a voice has
-no terminal status, or a completed voice has no bound output file (path and
-hash) in `artifacts`.
+<a id="loadout-invalid-model"></a>
+### `LOADOUT_INVALID_MODEL: "<id>" is not a plain model id; using full`
 
-**Fix.** Finish the phase. A missing voice is missing coverage; the validator
-never fills it in as N/A.
+**Meaning.** The model id given to the installer (`--model`) or in `GSTACK_MODEL` is not a plain id after normalizing (lowercase letters, digits, `.`, `_` and `-`, at most 80 characters), so it never reaches a launch file or a start line. The full skills are served; nothing failed. **Fix.** Pass the model id as your model list names it, for example `--model claude-opus-5-5` or `--model anthropic/claude-opus-5-5` ([loadouts](loadouts.md#how-gstack-picks-a-loadout)).
 
-<a id="artifact-guard-line-missing"></a>
-### `ARTIFACT_GUARD_LINE_MISSING`
+<a id="loadout-mismatch"></a>
+### `LOADOUT_MISMATCH: <baked id> vs <running id>: read <full root>/<skill>/SKILL.md now`
 
-**Meaning.** The run says `session_kind: unattended`, but its
-`review-record.md` does not carry the `GUARD_NOT_INSTALLED` line, so the
-record does not state that publication order was unverified.
+**Meaning.** The skill you opened is the lite render made for one model, and `GSTACK_MODEL` says this session runs another. Lite is measured only on the baked model. **Fix.** Read the named full SKILL.md and follow it instead of the lite one. To stop it recurring, run the installer with this session's model (`scripts/install.sh --model <id>`) and read skills from the `SKILL_ROOT` it prints.
 
-**Fix.** Start the run through `gstack-skill-start` (it prints the line) and
-keep the line in the review record.
+<a id="loadout-fallback"></a>
+### `LOADOUT_FALLBACK: <reason>; serving full`
 
-<a id="guard-not-installed"></a>
-### `autoplan guard: not enforced by this host; publication order is unverified (GUARD_NOT_INSTALLED)`
+**Meaning.** A lite tree could not be published (a render or dangling-reference failure, an unwritable state root, or a published folder whose files no longer match its `loadout.lock.json`), so the installer served the full skills and printed `SKILL_ROOT` for them. Nothing else changed. **Fix.** Fix the named reason; for a folder whose files changed, delete `<state root>/loadouts/<loadout>-<digest>` and rerun the installer, which publishes it again.
 
-**Meaning.** The autoplan publication hook only executes inside Claude Code.
-On every other host, and in every `unattended` session, the hook is present
-but never runs, so phase publication order rests on the snapshot hashes
-recorded per phase rather than on the guard.
+<a id="module-spec-invalid"></a>
+### `MODULE_SPEC_INVALID: …`
 
-**Fix.** Nothing on this host. The line is printed once per run and belongs
-in the review record; `gstack-artifact validate` requires it for an
-unattended run. On Claude Code a *missing* hook file still denies every
-guarded call (a broken install must not pass as an absent one).
+**Meaning.** A `--modules` token is not `-<module id>` or `+<module id>`, both `--loadout` and `--modules` were given, `gen:skill-docs` got a selection with exclusions but no `--out-dir`, or a render flag is missing or malformed. **Fix.** Write the spec as `<loadout>,-<id>,+<id>` (for example `full,-section:office-hours/second-opinion`) and pass the flags `bin/gstack-modules --help` lists.
 
-<a id="review-status-mismatch"></a>
-### `review-log: status mismatch ... (REVIEW_STATUS_MISMATCH)`
+<a id="module-unknown"></a>
+### `MODULE_UNKNOWN: "<id>" is not a module`
 
-**Meaning.** The row handed to `gstack-review-log` claims a `status`,
-`unresolved`, `issues_found` or `critical_gaps` that the `--findings` file
-contradicts (for example `status: clean` beside open findings). The row was
-not written.
+**Meaning.** The id names no skill, section, overlay or preamble piece. **Fix.** Copy the id from `bin/gstack-modules list`.
 
-**Fix.** Fix the findings file, not the claim, and log again. Omit the claimed
-fields and let the row be derived from the file.
+<a id="module-pinned"></a>
+### `MODULE_PINNED: <id> is pinned and can never be excluded`
 
-<a id="gate-rev-stale"></a>
-### `GATE_REV_STALE`
+**Meaning.** The spec removes a module the safety contract needs: the start command (`preamble:bash`), plan-mode rules, the question format, completion status, the unattended profile, /gstack-ship's review gates, the router or `/gstack-upgrade`. **Fix.** Drop `-<id>` from the spec; `bin/gstack-modules list --pinned` prints every pinned id.
 
-**Meaning.** The reply names a `gate_rev` older than the gate list's current
-revision, so it may answer items that changed.
+<a id="module-exclusion-unsafe"></a>
+### `MODULE_EXCLUSION_UNSAFE: <id>: referenced by <file>:<line>`
 
-**Fix.** Render the current list (`gstack-gate render <file>`), read it, and
-reply with the printed `gate_rev`.
+**Meaning.** The rendered tree still points at a module the loadout left out, so an agent following it would read a file that is not there. **Fix.** Exclude the referencing module as well, or wrap the referencing skeleton text in `{{IF_SECTION:<id>}}…{{/IF_SECTION}}` in its template (the text renders unchanged when the section loads). Nothing was published; rerun after the change.
 
-<a id="gate-reply-unparsed"></a>
-### `GATE_REPLY_UNPARSED`
+<a id="render-failed"></a>
+### `RENDER_FAILED: gen-skill-docs failed: …`
 
-**Meaning.** Part of the reply matched no gate item or option. Nothing was
-applied; the unparsed tokens are listed.
+**Meaning.** Generation itself failed for this loadout (an unresolved placeholder, an oversized skill, a missing section). **Fix.** Fix the named template or module and rerun. The staging directory was removed and `--out-dir` is unchanged.
 
-**Fix.** Reply with `all`, with `<id><option>` tokens (`d3b uc1a`), or with
-`all except <tokens>`. A bare `yes` or `no` is ambiguous across multi-option
-items and is never guessed.
+<a id="render-dest-not-owned"></a>
+### `RENDER_DEST_NOT_OWNED: <dir> exists and holds no loadout.lock.json`
 
-<a id="answer-by-required"></a>
-### `ANSWER_BY_REQUIRED`
+**Meaning.** `--out-dir` is a non-empty directory that an earlier `gstack-modules render` did not write, so replacing it could delete someone's files. **Fix.** Pass a new or empty directory, or the directory of an earlier render.
 
-**Meaning.** `gstack-autoplan answer` ran in an unattended run without
-`--by`, or with a value that is neither `human` nor `agent:<id>`. The
-artifacts must say who answered a gate: an owner typing tokens and an agent
-relaying or deciding them look identical in `decisions.jsonl` otherwise.
-Nothing was applied.
+## Per-repo cleanup (gstack-clean)
 
-**Fix.** Re-run with `--by human` when the owner typed the tokens, or
-`--by agent:<thread or id>` when an agent relays or decides. The value is
-recorded as `answered_by` on every decision row the reply answers and in the
-review record's gate line.
+These codes come from `bin/gstack-clean`, which reclaims old codex scratch in `<repo>/.gstack/tmp/`, browse logs over 1 MB and, with `--audit-days N`, old browse audit entries. It changes nothing unless you pass `--apply`, and `gstack-clean --help` lists what it touches.
 
-## Queue-aware ship: policy, restamp, tree receipt, ship receipt
+<a id="gstack-clean-usage"></a>
+### `gstack-clean: an unknown flag or a bad --audit-days value … (GSTACK_CLEAN_USAGE)`
 
-`gstack-ship-policy`, `gstack-restamp`, `gstack-tree-receipt`,
-`gstack-ship-receipt` and `gstack-evidence bundle|ancestor` share the exit
-table above and end each error line with a code in parentheses. The policy
-file is described in [docs/ship-policy.md](ship-policy.md); the queue flow in
-[docs/ship-policy.md#stamp-at-merge](ship-policy.md#stamp-at-merge).
+**Meaning.** A flag is not one of `--apply`, `--audit-days N`, `--json` or `--help`, or `--audit-days` got something other than a whole number of days from 1 to 99999. The line quotes the bad value and the last line is the usage line. Exit 2; nothing was read or changed. **Fix.** `gstack-clean --audit-days 30`, for example.
 
-<a id="policy-source-unavailable"></a>
-### `policy source unavailable — fix: git fetch origin <base> --depth=1 (POLICY_SOURCE_UNAVAILABLE)`
+<a id="gstack-clean-target-refused"></a>
+### `gstack-clean: the folder to clean is not a safe per-repo .gstack folder … (GSTACK_CLEAN_TARGET_REFUSED)`
 
-**Meaning.** The policy is read from the committed copy on `origin/<base>`,
-and that ref does not resolve here (a shallow or detached gate checkout, or a
-fetch that never happened). The tool exits 3 and never falls back to the
-working-tree file silently.
+**Meaning.** gstack-clean only cleans `<git toplevel>/.gstack` for the directory you run it in. It refuses outside a git checkout, when `.gstack` is a symlink, when `BROWSE_STATE_FILE` points at a different folder's `browse.json`, and when the folder is, holds or sits inside the gstack state root (`~/.gstack` by default), where your learnings and settings live. Exit 3; nothing was touched. **Fix.** Run it from inside the repository, unset `BROWSE_STATE_FILE` (or point it at this repository's `.gstack/browse.json`), and replace a symlinked `.gstack` with a real folder.
 
-**Fix.** `git fetch origin <base> --depth=1`, then rerun. To run against the
-branch's own file deliberately, pass `--policy-from head --allow-repo-commands`;
-the receipt then says `policy: head (unreviewed)`.
+<a id="gstack-clean-partial"></a>
+### `FAILED <path> <errno>` … `(GSTACK_CLEAN_PARTIAL)`
 
-<a id="policy-invalid"></a>
-### `POLICY_INVALID`
+**Meaning.** One or more removals or cuts failed, usually `EACCES` or `EPERM` (a read-only file or folder) or `EBUSY` (another program holds the file). Every other action finished. Exit 1. **Fix.** Rerunning is safe: fix the permissions on each FAILED path, or wait for the program holding it to finish, then run `gstack-clean --apply` again.
 
-**Meaning.** `.gstack/ship-policy.json` has an unknown key, a wrong type or a
-value outside its enum. The message names the key. Unknown keys are errors so
-a typo never silently means "default".
+<a id="gstack-clean-internal"></a>
+### `gstack-clean: unexpected gstack-clean failure … (GSTACK_CLEAN_INTERNAL)`
 
-**Fix.** `gstack-ship-policy validate` lists every problem;
-`gstack-ship-policy init --explain` prints each key, its meaning and default.
+**Meaning.** gstack-clean hit an error it does not expect; the line names it. Exit 1. Changes made before the error stay made, and each was checked right before it was made. **Fix.** Rerun once; if it repeats, report the printed error to the gstack maintainers.
 
-<a id="policy-containment"></a>
-### `POLICY_CONTAINMENT`
+<a id="runaway-usage"></a>
+### `RUNAWAY_USAGE: …` (gstack-runaway)
 
-**Meaning.** A repo-controlled input escapes its box: an absolute path or a
-`..` segment in `stamp_paths`, `release_outputs`, `changelog` or `mirror`; a
-glob whose expansion passes 512 regex characters; more than 64 entries in a
-list; a `release_tool` over 512 characters or holding a newline. At write time
-the same code names a matched file that resolves through a symlink to outside
-the repository.
+**Meaning.** `gstack-runaway` got no command, an unknown one, both or neither of `--thread` and `--dir`, a flag with no value, an unparseable `--now`, or a path that does not exist. Exit 2; nothing was read. **Fix.** Run `gstack-runaway --help` and pass the files the /runaway-stopper fetch program wrote.
 
-**Fix.** Keep paths repo-relative, globs short and lists small. A mirror may
-start with `..` (a sibling checkout) but may not contain an interior `..`.
+<a id="runaway-input"></a>
+### `RUNAWAY_INPUT: file=<path> …` (gstack-runaway)
 
-<a id="policy-exists"></a>
-### `POLICY_EXISTS`
+**Meaning.** That thread's file is not valid JSON, or lacks `cost.tokens`, a parseable `created_at` or numeric `tasks[].cost.tokens`. The thread is skipped (never counted as OK), the rest of the sweep still runs, `SWEEP:` counts it as `unreadable`, and the exit is 1. **Fix.** Fetch that thread again with `tools.thread.get` (the whole object, not a summary) and rerun the scan.
 
-**Meaning.** `gstack-ship-policy init` found an existing policy file and wrote
-nothing.
+<a id="gstack-pr-wait"></a>
+## gstack-pr-wait
 
-**Fix.** Edit the file, or pass `--force` to replace it with the example.
+`gstack-pr-wait <pr> [--repo owner/name] [--until green|ready|any-change]
+[--interval SECONDS] [--timeout MINUTES] [--exclude CHECK,...]` watches one pull request and prints
+one stdout line per real event, prefixed `#<pr>`; progress and recoverable
+errors go to stderr. `/land-and-deploy` Step 3 runs it with `--until green`.
+Exit 0 means the `--until` condition is met or the PR merged; exit 1 and 2
+end with one of the two codes below. `green` gates on every check on the
+head, as `gstack-ci-gate` does, so the two never disagree. Both read every
+attempt of each check suite as `gstack-ship-queue ready` does: a failed check
+whose rerun attempt created no jobs (GitHub's default list then hides it) and a
+workflow run that failed before creating any job (`check failed: <workflow>
+(run <id>, no jobs)`) block `green`, and a rerun that passed clears its
+failure. `gstack-pr-wait` also judges a check by its newer run when that run
+replaced a cancelled one (a workflow with `concurrency: cancel-in-progress`):
+passing, or pending while it runs, as `ready` does; a failed run beside a newer
+pass still blocks. A check the base
+branch requires (rulesets and classic branch protection) counts as pending
+until it appears. `--exclude <check,...>` leaves a named non-required check
+out of the verdict, as `gstack-ci-gate --exclude` does: it neither holds
+`green` while pending nor blocks when it fails, and the first poll logs
+`excluded from the verdict: <names>`; a required check cannot be excluded
+(`exclude refused for required check <name>`) and gates, and while a
+required-check source cannot be read nothing is excluded (`exclude refused for
+<names>: the required checks could not be read`), as `gstack-ci-gate` refuses
+its overrides. A 403 on the classic
+protection read (a token without admin scope) is logged and skipped, and the
+rulesets read still names the required checks. The review-bot lists are
+configuration: `gstack-config set pr_wait_gating_bots greptile,macroscope`
+and `pr_wait_advisory_bots coderabbit` (`none` empties a list); a bot owns
+the logins that start with its name and the checks that mention it, and an
+advisory bot's review is never waited for while its checks gate like any
+other. The loop
+is synchronous, so Ctrl-C and `kill` stop it at once; the lock it leaves is
+taken over by the next watcher for that PR once the pid is gone.
 
-<a id="repo-commands-not-allowed"></a>
-### `repo commands not executed (pass --allow-repo-commands) (REPO_COMMANDS_NOT_ALLOWED)`
+<a id="pr-wait-blocked"></a>
+### `#<pr> stopped: action needed (PR_WAIT_BLOCKED)`
 
-**Meaning.** The policy declares a command (`release_tool`), and the tool was
-run standalone. File presence never authorizes execution: outside `/ship` and
-`/land-and-deploy` a repo-declared command runs only with
-`--allow-repo-commands`. The commands were listed and nothing was written.
+**Meaning.** Exit 1. The condition cannot be met without a change to the PR:
+the lines above it say which. A check failed (name and link; `required check
+failed` when the base branch requires it); the merge state is DIRTY (the branch
+conflicts with its base); the PR was closed without merging; `--until ready` is
+blocked by unresolved review threads or a BEHIND branch; GitHub stayed
+unreachable for ten polls, or answered with a non-transient error
+(`gstack-pr-wait stopped: <gh message>`); or `--timeout` passed (default 60
+minutes) with the condition unmet (`gstack-pr-wait stopped: no green after 60
+minutes; still pending: <checks>`).
 
-**Fix.** Pass `--allow-repo-commands` when you mean to execute the repo's
-code (you already do when you run its tests), or drop the release tool.
+**Fix.** Act on the named line: fix the failing check and push, rebase or
+update the branch, resolve the threads, or read the gh message. After a
+timeout, decide whether the pending checks are worth waiting for and start
+again, with `--timeout 0` to wait without limit. Then start `gstack-pr-wait`
+again; its state file remembers what it already reported, so only new events
+print. A watcher that stopped on a gh error restarts cleanly once `gh auth
+status` passes.
 
-<a id="queue-stale"></a>
-### `QUEUE_STALE`
+<a id="pr-wait-refused"></a>
+### `gstack-pr-wait: the watcher did not start, or a local error stopped it before a verdict — ... (PR_WAIT_REFUSED)`
 
-**Meaning.** `gstack-restamp` was told the base SHA (`--expect-base`) or the
-merge order (`--expect-order`) the allocation assumed, and one of them moved:
-the base advanced, a predecessor is not merged, or a successor merged first.
-The JSON result carries `expected`, `actual` and `recompute`.
+**Meaning.** Exit 2, never a verdict on the PR. The target is not a PR number
+or URL, `--repo` is not `owner/name`, no repository could be read from the
+checkout, the PR cannot be read with the current `gh` login, an option is
+unknown, another `gstack-pr-wait` process (the line names its pid) already
+watches this PR from the same state root, so a second one would print
+duplicate events, or a local error (`a local error stopped the watch before a
+verdict: <message>`, an unwritable state root for example) ended the process.
+Exit 1 is reserved for `PR_WAIT_BLOCKED`, so a local fault never reads as a
+PR that needs action.
 
-**Fix.** Run the printed `recompute` command, which recomputes the version
-from the current base, then merge with the server-side head condition
-(`MERGE_CONDITION: sha=<head>`).
+**Fix.** Pass the number or URL and `--repo owner/name`, check `gh auth
+status`, fix the named local error, or let the running watcher finish. If no
+events reach you from the named pid, `kill <pid>` and start again; a lock
+whose pid is no longer alive is taken over without that step.
 
-<a id="restamp-version-source"></a>
-### `RESTAMP_VERSION_SOURCE`
+## gstack-error-capture
 
-**Meaning.** The configured version source (`VERSION`, `.gstack/version-path`)
-is absent, ambiguous or broken at the base revision or on the branch, so there
-is no version to bump from.
+`gstack-error-capture` runs one target CLI for `/devex-review` Step 3 with no
+terminal, a scrubbed environment and a private temporary HOME, and prints one
+redacted JSON record. Its own failures print one stderr line,
+`gstack-error-capture: <what>; fix: <fix> (<CODE>)`, and no record. Exit 2 is a
+usage error, 3 a refusal, 1 a helper failure. `gstack-error-capture --help` lists
+every flag and code.
 
-**Fix.** Create `VERSION` or pin the manifest path in `.gstack/version-path`
-on the base branch. gstack never substitutes `0.0.0.0`.
+<a id="dx-capture-usage"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_USAGE)`
 
-<a id="restamp-merge-conflict"></a>
-### `RESTAMP_MERGE_CONFLICT`
+**Meaning.** Gstack-error-capture arguments are malformed: an unknown flag, a flag missing its value, no `--`, or no command after it. Exit 2.
 
-**Meaning.** `--after <pr>` builds the merge of the branch and the
-predecessor's head in a throwaway worktree, and that merge conflicts. The
-branch is untouched.
+**Fix.** Rerun as `gstack-error-capture [--deadline <s>] [--max-bytes <n>] [--pass-env NAME,...] [--copy-config <path>] [--cwd <dir>] [--approved] [--launch-check] -- <cmd> [args]`: flags before `--`, the command and its arguments after it.
 
-**Fix.** Merge the predecessor (or the base once it merges) into the branch
-under `/ship` Step 3's conflict rules, then run `--after` again.
+<a id="dx-capture-bad-deadline"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_BAD_DEADLINE)`
 
-<a id="restamp-release-tool-failed"></a>
-### `RESTAMP_RELEASE_TOOL_FAILED`
+**Meaning.** --deadline is not a positive number of seconds (at most 3600, up to 3 decimals). Exit 2.
 
-**Meaning.** The policy's `release_tool` exited non-zero inside the staging
-worktree. The branch was not written; the journal records the stage.
+**Fix.** Rerun with `--deadline 20`.
 
-**Fix.** Run the tool by hand in the repo, fix it, then rerun `gstack-restamp`.
+<a id="dx-capture-bad-max-bytes"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_BAD_MAX_BYTES)`
 
-<a id="restamp-output-outside-allowed"></a>
-### `RESTAMP_OUTPUT_OUTSIDE_ALLOWED`
+**Meaning.** --max-bytes is not an integer from 1 to 1048576. Exit 2.
 
-**Meaning.** The release tool changed a path outside its allowed-output set
-(the version files, lockfiles, the CHANGELOG, `stamp_paths` and
-`release_outputs`). The restamp refused before writing anything to the branch.
+**Fix.** Rerun with `--max-bytes 65536`.
 
-**Fix.** Add the path to `release_outputs` on the base branch when it is a
-legitimate generated output, or stop the tool from writing it.
+<a id="dx-capture-bad-pass-env"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_BAD_PASS_ENV)`
 
-<a id="restamp-conflict"></a>
-### `RESTAMP_CONFLICT`
+**Meaning.** --pass-env names an invalid or unset variable, or one the containment owns (PATH, HOME, XDG_CONFIG_HOME, TERM, USERPROFILE). Exit 2.
 
-**Meaning.** While applying or rolling back, a file no longer held the bytes
-the journal recorded (someone edited it after the stage ran). Overwriting it
-would lose that edit, so the restamp stopped.
+**Fix.** Rerun with `--pass-env NAME with NAME set in the calling environment`.
 
-**Fix.** Read `.gstack/tmp/restamp-journal.json`, reconcile the named file by
-hand, then rerun `gstack-restamp` (idempotent: a complete stamp is a no-op).
+<a id="dx-capture-bad-cwd"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_BAD_CWD)`
 
-<a id="restamp-predecessor-moved"></a>
-### `PREDECESSOR MOVED <old> -> <new> — fix: gstack-restamp --after <pr> again (RESTAMP_PREDECESSOR_MOVED)`
+**Meaning.** --cwd is not an existing directory. Exit 2.
 
-**Meaning.** The gate ran on a synthetic tree built against a predecessor
-head that is no longer that PR's head, so the gated tree is not the tree that
-will merge. The receipt refuses `gate-reuse: eligible`.
+**Fix.** Rerun with `--cwd <existing directory> --approved`.
 
-**Fix.** `gstack-restamp --after <pr>` again, gate the new synthetic tree, and
-read the receipt again.
+<a id="dx-capture-approval-required"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_APPROVAL_REQUIRED)`
 
-<a id="changelog-duplicate-heading"></a>
-### `CHANGELOG_DUPLICATE_HEADING`
+**Meaning.** --pass-env, --copy-config or --cwd was given without --approved; they hand the target credentials or real files. Exit 3.
 
-**Meaning.** Two sections share one version heading, usually a stamp that
-re-headed `[Unreleased]` beside an entry that already carried the version.
+**Fix.** Ask the user to approve the named variables, files or directory, then add --approved.
 
-**Fix.** Merge them into one entry under the new version.
+<a id="dx-capture-config-refused"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_CONFIG_REFUSED)`
 
-<a id="changelog-top-mismatch"></a>
-### `CHANGELOG_TOP_MISMATCH`
+**Meaning.** --copy-config names a missing file, a symlink, a non-regular file, a path outside HOME, a duplicate, or a file over 1 MiB. Exit 3.
 
-**Meaning.** After the stamp, the first entry's heading is not the version in
-`VERSION`.
+**Fix.** Rerun with `--copy-config <regular file under $HOME, no symlinks>`.
 
-**Fix.** `gstack-restamp` moves the PR's section to the top; if a hand edit
-undid that, fix the heading or rerun the restamp.
+<a id="dx-capture-not-found"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_NOT_FOUND)`
 
-<a id="changelog-section-missing"></a>
-### `CHANGELOG_SECTION_MISSING`
+**Meaning.** The command does not resolve to an executable file; the record carries launch "not_found" and nothing ran. Exit 1.
 
-**Meaning.** The CHANGELOG has neither an `[Unreleased]` section nor one
-headed by the version currently stamped on the branch, so there is nothing to
-re-head.
+**Fix.** Install the command or pass its absolute path after --.
 
-**Fix.** Under stamp-at-merge, write the PR's entry under `## [Unreleased]`;
-the restamp turns it into `## [<version>] - <date>`.
+<a id="dx-capture-temp-dir"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_TEMP_DIR)`
 
-<a id="gate-reuse-not-eligible"></a>
-### `gate-reuse: not-eligible (<what changed>) — fix: <rerun command> (GATE_REUSE_NOT_ELIGIBLE)`
+**Meaning.** The private 0700 containment directory under the gstack state root could not be created. Exit 1.
 
-**Meaning.** Tree identity alone is not gate evidence. The receipt compares
-the gated identity (tree modulo stamps, runtime pins, lockfile hash, CI
-workflow hashes, gate command hash, executed selection, runner image) with the
-current one and names what differs, or the stamp-sensitive gates that must
-rerun on the final tree.
+**Fix.** Make $GSTACK_STATE_ROOT/error-capture a writable directory you own (not a symlink), then rerun.
 
-**Fix.** Rerun the named lanes with the printed command on the stamped tree,
-or pass `--force-gate <reason>` in `/ship` to run the full gate again.
+<a id="dx-capture-containment-unavailable"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_CONTAINMENT_UNAVAILABLE)`
 
-<a id="evidence-identity-unknown"></a>
-### `EVIDENCE_IDENTITY_UNKNOWN`
+**Meaning.** Process-group or Windows job containment is unavailable on this platform; nothing ran. Exit 1.
 
-**Meaning.** The bundle (or ledger record) lacks a committed tree id, runtime
-versions, lockfile hashes or the command hash, so no reuse decision can rest on
-it. Imported assertions without verification count as unknown too.
+**Fix.** Run the capture on Linux, macOS or Windows with job objects available.
 
-**Fix.** Rebuild the bundle on the gate machine after the lanes ran on a
-committed head: `gstack-evidence bundle --out <file> --label <lane>...`.
+<a id="dx-capture-supervisor-failed"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_SUPERVISOR_FAILED)`
 
-<a id="evidence-bundle-invalid"></a>
-### `EVIDENCE_BUNDLE_INVALID`
+**Meaning.** The deadline supervisor failed before reporting a result. Exit 1.
 
-**Meaning.** The bundle is not valid JSON or not `gstack-evidence-bundle` v1.
+**Fix.** Rerun the same command once; if it repeats, run bin/gstack-qa-deadline --help to check the supervisor.
 
-**Fix.** Rebuild it with `gstack-evidence bundle`; a bundle is never hand-edited.
+<a id="dx-capture-interrupted"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_INTERRUPTED)`
 
-<a id="preregistration-not-ancestor"></a>
-### `PREREGISTRATION_NOT_ANCESTOR`
+**Meaning.** The helper received SIGINT, SIGTERM or SIGHUP; the target group was killed and no record was printed. Exit 1.
 
-**Meaning.** A `preregistration_shas` entry in the policy is not an ancestor
-of HEAD, so the preregistered eval does not describe this branch.
+**Fix.** Rerun the same command without interrupting it.
 
-**Fix.** Merge or rebase so the commit is in the branch history, or remove the
-entry on the base branch. `gstack-evidence ancestor <sha>...` prints one line
-per entry; the ship receipt records the result.
+<a id="dx-capture-redaction-failed"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_REDACTION_FAILED)`
 
-<a id="history-policy-violation"></a>
-### `HISTORY_POLICY_VIOLATION`
+**Meaning.** The finished record still matched a secret check, so nothing was printed. Exit 1.
 
-**Meaning.** The policy says `history: merge-only` and the plan would squash,
-rebase or otherwise rewrite the branch: `gstack-ship-policy check-history
---plan squash|rebase` refuses (exit 3) before anything moves, and without
-`--plan` it reports the violation (exit 1) when the pushed branch is no longer
-an ancestor of HEAD.
+**Fix.** Do not rerun with more --pass-env; report the command name to the gstack maintainers.
 
-**Fix.** `git merge origin/<base>` and keep every commit; merge the PR with a
-merge commit.
+<a id="dx-capture-internal"></a>
+### `gstack-error-capture: ... (DX_CAPTURE_INTERNAL)`
 
-<a id="receipt-missing"></a>
-### `RECEIPT_MISSING`
+**Meaning.** Unexpected helper failure; the line names the error class and its first stack frame. Exit 1.
 
-**Meaning.** `gstack-ship-receipt read --pr <n>` found no
-```` ```gstack-ship-receipt ```` block in the PR body.
+**Fix.** Rerun once; if it repeats, report the printed frame to the gstack maintainers.
 
-**Fix.** `/ship` Step 18 writes it (`gstack-ship-receipt write ... --pr <n>`);
-for an older PR, write it once by hand with the same command.
+## Prose lint (gstack-prose-lint)
 
-<a id="receipt-invalid"></a>
-### `RECEIPT_INVALID`
+`bin/gstack-prose-lint` reads the prose /gstack-ship is about to publish, a CHANGELOG
+entry (Step 13) and the sections the author writes in the PR body (Step 19:
+`## Why`, `## What changed` and `## Blast radius`, through `--sections`), and the quality-gate
+workflow runs it over `CHANGELOG.md`'s `[Unreleased]` block. It decides only
+what a regular expression can: autopilot vocabulary, "not just X, but Y",
+metaphor nouns, a colon used as a conjunction, a bold label that restates its
+line, an arrow or a dropped article standing in for a sentence, and a fence or
+HTML comment left open (`unclosed-block`), because nothing after it was read.
+Fenced code, inline code, URLs, HTML comments and quoted words are never read,
+so the problem quoted in `## Why` is the person's to phrase. Everywhere else (a
+template, a doc, this file) it is a report: run it, read it, keep your em dashes.
 
-**Meaning.** The block exists but does not validate against the `ship-receipt`
-schema (`gstack-artifact schema ship-receipt`).
+<a id="prose-lint-found"></a>
+### `PROSE_LINT_FOUND`
 
-**Fix.** Regenerate it with `gstack-ship-receipt write`; never hand-edit the
-block.
-<a id="execution-unknown"></a>
-### `EXECUTION_UNKNOWN`
+**Meaning.** A gated run (`--gate`) found at least one tell in the text it was
+given. Each `PROSE: <file>:<line> <rule> "<match>" (<hint>)` line above the
+trailer names the rule and what to write instead; `PROSE_LINT: found=<n>` counts
+them. With `--unreleased` only the `## [Unreleased]` block was read; with
+`--base <ref>` only the lines the working tree added since the merge base; with
+`--sections <a,b>` only the text under those `## ` headings (under `--gate`, a
+file with none of them is exit 2, not a pass: the draft lost a heading).
 
-**Meaning.** `gstack-autoplan` recorded a dispatch intent for an attempt (the
-prompt was handed to a reviewer) but no terminal record followed: no `submit`,
-no cancellation. The runner was killed, or the parent never came back. The
-provider may have finished and charged; snapshot hashes prove which input was
-sent, not whether the review completed. The spend ledger keeps the attempt's
-reservation.
+**Fix.** Rewrite each named line in the draft the way its hint says (a measurement
+such as `1.6740 → 1.7010` and the `before → after` heading are not findings), then
+rerun the same command. The PR body's verbatim tool sections (the approvals
+table, issue links, review findings, the coverage diagram) are outside
+`--sections` and are never read, so a finding there means the compose block was
+edited: restore its `--sections` list. A rule that keeps flagging correct prose
+is a bug in `lib/prose-lint.ts`: file it with the sentence.
 
-**Fix.** If the reviewer finished, submit its result with the same attempt id
-(`gstack-autoplan submit --out <dir> --phase <p> --voice <v> --result <file>
---model <id> --attempt <id>`); a late result is still bound. If it did not,
-redispatch explicitly with `gstack-autoplan next --out <dir> --redispatch
-<attempt>`. `resume` and `next` never redispatch an ambiguous attempt on their own.
+## Plain titles (gstack-plain-title)
 
-<a id="run-locked"></a>
-### `RUN_LOCKED`
+These codes come from `bin/gstack-plain-title`, which /gstack-ship, gstack-post and the "Plain title" CI check run so that PR titles, branch names, PR openings, changelog entries and commit subjects say in everyday words what changed. The rules are in [ship-policy.md](ship-policy.md#plain-titles); the word list is the repository's `.gstack/plain-titles.json`. Each finding prints as `PLAIN_TITLE: <CODE> <kind> "<match>" — <hint>`, naming only the matched words, never the whole title or body.
 
-**Meaning.** Another `gstack-autoplan` process holds `<dir>/run.lock` (pid,
-host and start time are in the file). Every mutating command takes the lock
-for its duration, so two writers never interleave.
+<a id="plain-title-refused"></a>
+### `PLAIN_TITLE: PLAIN_TITLE_REFUSED <kind> "<match>" — …`
 
-**Fix.** Wait for the owner to exit. If its pid is gone (a killed runner),
-`gstack-autoplan resume --out <dir>` takes ownership and reconciles open
-attempts; a lock whose pid is alive is never stolen.
+**Meaning.** The front of the PR title (everything before one optional trailing group of references such as `(GST-1713)` or `(#4122)`) holds a tracker code, a word from the policy's `terms` list, or a `word(scope):` prefix. Exit 1; gstack-post posts nothing, and the CI check fails. **Fix.** Rewrite the title as a plain sentence about what changed for someone using the project, for example "Stop gstack from hitting GitHub's rate limit while it waits on PRs (GST-1713)". Editing the title reruns the CI check.
 
-<a id="run-not-initialized"></a>
-### `RUN_NOT_INITIALIZED`
+<a id="plain-branch-refused"></a>
+### `PLAIN_TITLE: PLAIN_BRANCH_REFUSED <kind> "<match>" — …`
 
-**Meaning.** The `--out` directory has no `run.json` written by
-`gstack-autoplan`, so `submit`, `status`, `answer` and `resume` have nothing to
-act on.
+**Meaning.** The branch name holds a tracker code or a listed word before its last segment. Hyphens and underscores count as spaces, one tracker code at the very end is fine (`capy/github-rate-limit-gst-1713`), and branches gstack generates (`release/`, `wave/`, `gstack-land-repair/`) are exempt. /gstack-ship refuses it before the first push; CI only warns, since a pushed branch cannot be renamed in place. **Fix.** Name the next branch in plain words; for this one, open a new branch only if the PR has not been pushed yet.
 
-**Fix.** Start the run with `gstack-autoplan next --plan <file> --out <dir>`;
-the first `next` initializes the run (restore point, active plan, manifest).
+<a id="plain-opening-refused"></a>
+### `PLAIN_TITLE: PLAIN_OPENING_REFUSED <kind> "<match>" — …`
 
-<a id="phase-not-awaiting"></a>
-### `PHASE_NOT_AWAITING`
+**Meaning.** The readable part of the PR body (everything above the `<!-- gstack:agent-notes -->` marker) does not start with a plain paragraph: it starts with a heading, code block, list, table, HTML or image, or names a tracker code or listed word. /gstack-ship refuses it, and so does CI in a repository with a policy for PRs created on or after its `body_since` date. **Fix.** Start the body with up to three plain lines: what changed for a user, why, and anything the reader has to do. Move codes and records into the Agent notes section at the end.
 
-**Meaning.** `submit` named a phase or voice that is not waiting for a result:
-the phase is already closed, not yet opened, or the voice already has a bound
-result.
+<a id="plain-body-refused"></a>
+### `PLAIN_BODY: PLAIN_BODY_REFUSED <kind> "<match>" — …`
 
-**Fix.** Run `gstack-autoplan status --out <dir>` and submit for the attempt
-the last `next` printed (`ATTEMPT: ... phase=<p> voice=<v>`).
+**Meaning.** The PR body, folded the way gstack-post posts it, breaks the plain shape (docs/writing-prs.md). `visible-lines`: more than three lines or 600 characters show before the first fold. `unfolded`: text sits outside a fold between the first fold and the Agent notes section, or a `## ` heading is left open that `unfolded_headings` in `.gstack/plain-titles.json` does not list (a `<!-- gstack-post: keep-unfolded -->` line keeps a section open only where there is no such file). `term`: a listed word appears above the Agent notes section (code spans, code blocks, links and quotes are skipped). `receipt-placement`: the /gstack-ship receipt sits outside the Agent notes section, or text follows that section. gstack-post exits 4 and posts nothing, and the Plain title CI check fails, in a repository with `.gstack/plain-titles.json` and for a PR created on or after its `body_since` date; everywhere else, and for comments, these are warnings. **Fix.** Rewrite the body file the way the line says: up to three plain lines first, every other section under a `## ` heading (gstack-post folds it; `gstack-post fold --body-file F` shows the result without posting), and records in the Agent notes section. A section another check needs open goes in `unfolded_headings` (docs/writing-prs.md#sections-kept-open). Then post it again; an edited body reruns the CI check.
 
-<a id="attempt-mismatch"></a>
-### `ATTEMPT_MISMATCH`
+<a id="plain-changelog-refused"></a>
+### `PLAIN_TITLE: PLAIN_CHANGELOG_REFUSED <kind> "<match>" — …`
 
-**Meaning.** The `--attempt` id is not the open attempt for that phase and
-voice, or that attempt was already submitted. A result is bound exactly once;
-a second submit of the same attempt is refused rather than overwriting the
-first.
+**Meaning.** The changelog entry holds a tracker code, or its bold lead holds a listed word. Code spans, code blocks, links and quoted words are skipped. **Fix.** Drop tracker codes from the entry and rewrite the bold lead in everyday words.
 
-**Fix.** Pass the attempt id printed by `next` for this voice. To replace a
-bound result, reopen the phase through `answer` (a scope-changing choice) or
-start a new run.
+<a id="plain-commit-refused"></a>
+### `PLAIN_TITLE: PLAIN_COMMIT_REFUSED <kind> "<match>" — … (warning only)`
 
-<a id="result-receipt-missing"></a>
-### `RESULT_RECEIPT_MISSING`
+**Meaning.** A commit subject on the PR breaks the title rule. This is always a warning: the squash commit on main takes the PR title, which the title check already guards. **Fix.** Write later commit subjects as plain sentences; nothing needs rewriting now.
 
-**Meaning.** The result file does not begin with the full-read receipt the
-prompt asked for: `INPUT: <phase> <snapshot sha256>`. Either the reviewer did
-not read the prompt file through EOF, or the result belongs to a different
-snapshot (the plan changed between dispatch and submit).
+<a id="plain-policy-invalid"></a>
+### `gstack-plain-title: .gstack/plain-titles.json is not valid JSON or breaks the schema … (PLAIN_POLICY_INVALID)`
 
-**Fix.** The reviewer's first line must be the INPUT line from its prompt
-file. If the plan changed, run `next` again for a fresh snapshot and
-redispatch; a result for an older snapshot is never bound to the current phase.
+**Meaning.** The policy file does not parse, has an unknown key, a `codes` entry that is not a valid regex or matches empty text, an `allow` entry without a reason, or a `since` that is not a date. Exit 3; nothing was checked. **Fix.** Fix the key the line names, then run `gstack-plain-title validate`.
 
-<a id="result-findings-missing"></a>
-### `RESULT_FINDINGS_MISSING`
+<a id="docs-only-error"></a>
+### `DOCS_ONLY: error (DOCS_ONLY_ERROR: git … ; fix: …)`
 
-**Meaning.** The result has no valid canonical findings block. Every reviewer
-returns, beside its prose, one fenced block:
+**Meaning.** `gstack-docs-only` could not read the change. Usually a ref is missing: CI checked out one
+commit, or `origin/<base>` was never fetched. It exits 2, writes `docs_only=false`, and every caller runs
+the full suites. **Fix.** Fetch both commits (`actions/checkout` with `fetch-depth: 2` on the merge ref, or
+`git fetch origin <base>`), then rerun. See [pregate.md](pregate.md#docs-only).
 
-````
-```gstack-findings
-{"severity":"High","title":"...","file":"lib/x.ts","line":12,"fix":"..."}
-```
-````
+## E2E digital twin receipt codes
 
-one JSON object per line with at least `severity` (`Critical`, `High`,
-`Medium`, `Low`, `Informational`) and `title`. An empty fence means the
-reviewer found nothing; a missing fence or a malformed row means the result
-cannot be reconciled and is refused.
+These codes come from `bin/gstack-e2e-receipt` (`lib/e2e-receipt.ts`, `lib/e2e-receipt-cli.ts`). See [docs/digital-twin.md](digital-twin.md) for the full guide.
 
-**Fix.** Ask the reviewer for the fence (the prompt names it), or add the rows
-from its prose yourself and submit again. Reconciliation runs on these rows,
-not on the prose; a prose-only review has no completeness check.
+<a id="e2e-usage"></a>
+### `E2E_USAGE`
+**Meaning.** Invalid CLI arguments or missing required flags (exit 2). **Fix.** Run `gstack-e2e-receipt --help` to see supported subcommands and required flags.
 
-<a id="model-family-conflict"></a>
-### `MODEL_FAMILY_CONFLICT`
+<a id="e2e-input-version"></a>
+### `E2E_INPUT_VERSION`
+**Meaning.** Unsupported `schema_version` in `.gstack/e2e.json` or a receipt file (exit 2). **Fix.** Use `schema_version: 1` and regenerate the receipt with `gstack-e2e-receipt run`.
 
-**Meaning.** The outside voice's model is in the same family as the native
-reviewer (both Anthropic, both OpenAI, ...), or its family cannot be
-determined from the id. Two voices from one family are one voice; the record
-says which was which.
+<a id="e2e-secret-detected"></a>
+### `E2E_SECRET_DETECTED`
+**Meaning.** A high-severity secret or live credential appeared in captured logs, twin observations, or metadata before persistence; no logs were written (exit 1). **Fix.** Replace live credentials with synthetic test tokens (`sk_test_*`), strip secret logging, and rerun.
 
-**Fix.** Run the outside voice on a model from another family and pass its id
-with `--model`. Families recognized: anthropic, openai, google, xai, deepseek,
-qwen, zai, moonshot, meta, mistral, minimax. An id the table cannot classify
-is refused; name the model fully (`openai/gpt-6-astra`, not `astra`).
+<a id="e2e-internal"></a>
+### `E2E_INTERNAL`
+**Meaning.** Unexpected internal CLI, process spawn, or filesystem error (exit 1). **Fix.** Inspect stderr for the underlying system error, confirm the suite command exists, and rerun.
 
-<a id="spend-cap-exceeded"></a>
-### `SPEND_CAP_EXCEEDED`
+<a id="e2e-scenario-failed"></a>
+### `E2E_SCENARIO_FAILED`
+**Meaning.** The E2E driver exited non-zero, reported a failed or errored scenario, or emitted contradictory or duplicate scenario rows (exit 1). **Fix.** Inspect the failing scenario output in the run directory, fix the defect, and rerun.
 
-**Meaning.** `spent + reserved + next_estimate` would exceed `--spend-cap`.
-The ledger (`<dir>/spend.json`) counts unsettled reservations and unknown
-charges at their reservation, so a crashed attempt keeps its cost held until
-it is settled or released.
+<a id="e2e-timeout"></a>
+### `E2E_TIMEOUT`
+**Meaning.** The suite hit its hard deadline and was terminated (exit 1). **Fix.** Fix hanging twin or driver processes (bind ephemeral `127.0.0.1:0` ports and add idle-exit timers) or raise `timeout_ms` in `.gstack/e2e.json`.
 
-**Fix.** Raise `--spend-cap`, settle attempts whose actual cost is known
-(`submit --usage-usd <n>`), release attempts that never ran (`gstack-autoplan
-release --attempt <id>`), or stop here. Host-dispatched subagent spend is
-`unknown`, never zero.
+<a id="e2e-zero-run"></a>
+### `E2E_ZERO_RUN`
+**Meaning.** The suite exited cleanly without recording any executed scenario (exit 1). **Fix.** Verify test selectors and emit scenario records into `$GSTACK_E2E_OBS_DIR` so at least one scenario executes.
 
-<a id="consensus-missing"></a>
-### `CONSENSUS_MISSING`
+<a id="e2e-contract-violation"></a>
+### `E2E_CONTRACT_VIOLATION`
+**Meaning.** One or more digital twins recorded wire-contract validation violations during the run (exit 1). **Fix.** Inspect the RFC 9457 JSON pointer and detail on the failing request, align the client payload or pinned contract, and rerun.
 
-**Meaning.** `next` for the Eng phase found a closed prior phase without its
-consensus record (`<phase>-consensus.md` plus its reconciliation rows), so the
-Eng prompt would be sent without that phase's summary.
+<a id="e2e-unmatched-route"></a>
+### `E2E_UNMATCHED_ROUTE`
+**Meaning.** A digital twin received an HTTP request for an undeclared route (exit 1). **Fix.** Add the missing operation to the pinned contract and twin router, or fix the client endpoint path, then rerun.
 
-**Fix.** `gstack-autoplan resume --out <dir>` re-closes the phase through
-reconciliation. The Eng dispatch is refused until every closed phase has its
-summary; it is never sent partially.
+<a id="e2e-twin-unused"></a>
+### `E2E_TWIN_UNUSED`
+**Meaning.** A required or declared digital twin observed zero requests without explicit `expected_requests: 0` (exit 1). **Fix.** Confirm the app routes external calls through the twin `BASE_URL` environment variable and exercises that service.
 
-<a id="outside-runner-unavailable"></a>
-### `OUTSIDE_RUNNER_UNAVAILABLE`
+<a id="e2e-non-loopback-twin"></a>
+### `E2E_NON_LOOPBACK_TWIN`
+**Meaning.** A digital twin URL is not an `http://` loopback origin (`127.0.0.1`, `localhost`, or `[::1]`) (exit 1). **Fix.** Bind the local twin to `http://127.0.0.1:0` and fail closed on any non-loopback `BASE_URL` override before sending requests.
 
-**Meaning.** `gstack-outside-voice run --runner <r>` cannot run here:
-`codex-cli` found no `codex` binary or no login, `api` found neither
-`OPENAI_API_KEY` nor `ANTHROPIC_API_KEY` for the model's family, or
-`host-subagent` was called without `--result <file> --model <id>`. When
-another runner is configured (`--fallback` or `GSTACK_OUTSIDE_RUNNER`), the
-line reads `codex-cli unavailable; using <runner>` and the review proceeds on
-that runner; it is a full outside voice, not a degraded one. With no other
-runner, this is missing coverage.
+<a id="e2e-live-parity-stale"></a>
+### `E2E_LIVE_PARITY_STALE`
+**Meaning.** Per-service `contract_parity.checked_at` is older than `max_parity_age_days` or set in the future (exit 3 when `--require-live-parity` is active; advisory warning otherwise). **Fix.** Run the sandbox contract-refresh or Pact provider verification check and pass the fresh parity file via `--parity`.
 
-**Fix.** `gstack-codex-login` logs Codex in from `OPENAI_API_KEY`
-(unattended machines); or set the API key and pass `--runner api`; or run the
-review on a cross-family subagent and submit its file with `--runner
-host-subagent --result <file> --model <id>`.
+<a id="e2e-live-parity-unverified"></a>
+### `E2E_LIVE_PARITY_UNVERIFIED`
+**Meaning.** Required live contract parity is `local-only` or lacks verified operations, source, and `evidence_sha256` (exit 3). **Fix.** Verify the pinned contract against a real sandbox, Pact broker, or spec diff and record its `contract_parity` evidence.
 
-<a id="reality-row-missing"></a>
-### `REALITY_ROW_MISSING`
+<a id="e2e-missing-run"></a>
+### `E2E_MISSING_RUN`
+**Meaning.** A declared E2E suite has no verified observed or CI receipt for the current tree (exit 4). **Fix.** Run `gstack-e2e-receipt run --suite <name>` on the clean target tree before verifying or shipping.
 
-**Meaning.** `gstack-plan-reality check --phase <p> <review>` found no
-`REALITY: <row> …` line for a row the review must carry (every tier 1 row:
-`premise-table`, `already-done`, `surface-check`, `binding-decisions`,
-`numbers`, `deferred-asks`, `pr-count`; plus the tier 2 rows whose scope was
-passed with `--scope`), or a tier 1 row was marked `n/a`. The check prints
-`PLAN_REALITY: phase=<p> rows=<n>/<m> missing=<ids> verdict=<v>` and exits
-`1`. In an unattended run the verdict is `incomplete` and the phase does not
-close; interactively it is `repair`: produce the missing rows and re-check, at
-most twice, then warn at the gate with each row still missing.
+<a id="e2e-self-reported"></a>
+### `E2E_SELF_REPORTED`
+**Meaning.** The receipt was created via `import` (`execution_mode: "self-reported"`) and can never pass as verified execution (exit 4). **Fix.** Run the suite directly under `gstack-e2e-receipt run --suite <name> -- <cmd>` to record observed execution.
 
-**Fix.** `gstack-plan-reality rows --phase <p> [--scope <csv>]` prints each
-row's check. Work it and end the review with one line per row,
-`REALITY: <row> pass|finding <summary> <file:line>`.
+<a id="e2e-tree-dirty"></a>
+### `E2E_TREE_DIRTY`
+**Meaning.** The git working tree had uncommitted tracked changes during the run (exit 4). **Fix.** Commit or discard tracked edits and rerun `gstack-e2e-receipt run` on the clean tree.
 
-<a id="reality-receipt-missing"></a>
-### `REALITY_RECEIPT_MISSING`
+<a id="e2e-stale-receipt"></a>
+### `E2E_STALE_RECEIPT`
+**Meaning.** The receipt `tree_sha` does not match the target tree or its canonical `artifact_sha256` failed integrity verification (exit 4). **Fix.** Rerun `gstack-e2e-receipt run` on the current target commit; never edit a receipt by hand.
 
-**Meaning.** A `REALITY:` line names its row and status but carries no
-receipt. A receipt is `path:line`, `path:line-line` or a commit sha; it is what
-makes the row a check rather than a claim.
+<a id="e2e-contract-pin-changed"></a>
+### `E2E_CONTRACT_PIN_CHANGED`
+**Meaning.** A pinned contract file on disk changed, went missing, or escaped the repository root after the receipt was recorded (exit 4). **Fix.** Keep contract files repo-relative without symlinks and rerun `gstack-e2e-receipt run` after updating any pinned contract.
 
-**Fix.** Add where the check was made to the line, for example
-`REALITY: already-done pass 0 hits since 2026-10-09 for bin/gstack-doctor 91bbd9e`
-or `REALITY: surface-check finding bun upgrade --version absent on 1.3.14 bin/gstack-capy-install:52`.
+<a id="e2e-contract-unverified"></a>
+### `E2E_CONTRACT_UNVERIFIED`
+**Meaning.** A twin has an empty or `unverified` `contract_manifest`, `strict_contract_validation: false`, or an empty `no_claim` statement (exit 4). **Fix.** Pin bundled contract files with `strict_contract_validation: true` and document uncovered provider behavior in `no_claim`.
 
-## Pre-gate: generated-file registry, gstack-pregate, issue links
+<a id="e2e-partial-skip"></a>
+### `E2E_PARTIAL_SKIP`
+**Meaning.** One or more scenarios were skipped or expected scenarios from `.gstack/e2e.json` did not execute (exit 4). **Fix.** Remove unplanned skips and ensure every scenario declared in `expected_scenarios` runs and passes.
 
-Both tools read their pin file (`.gstack/generated.json`, `.gstack/pregate.json`)
-from `origin/<base>`, never the working tree, and run repo-declared commands only
-under `--allow-repo-commands` or inside `/ship`. Details: docs/pregate.md.
+<a id="e2e-log-oversize"></a>
+### `E2E_LOG_OVERSIZE`
+**Meaning.** Captured suite output exceeded the bounded secret-scan byte limit and could not be safely verified (exit 4). **Fix.** Reduce verbose debug logging in the E2E suite so stdout/stderr stays within the bounded scan limit, then rerun.
 
-<a id="regen-registry-invalid"></a>
-### `REGEN_REGISTRY_INVALID`
+## CI audit codes
 
-**Meaning.** `.gstack/generated.json` is not valid JSON, has an unknown key, a
-missing `id`/`inputs`/`outputs`, or a duplicate id.
+These codes come from `bin/gstack-ci-audit` (`lib/ci-audit/*`). See [docs/ci-audit.md](ci-audit.md) for usage and exit-code details.
 
-**Fix.** `gstack-regen validate` prints every error with its JSON path; compare
-with `gstack-regen init --explain` and fix the file on the base branch.
+<a id="ci-audit-usage"></a>
+### `CI_AUDIT_USAGE`
+**Meaning.** Invalid CLI arguments or unknown flag passed to `gstack-ci-audit` (exit 2). **Fix.** Run `gstack-ci-audit --help` to view supported subcommands and options.
 
-<a id="regen-containment"></a>
-### `REGEN_CONTAINMENT`
+<a id="ci-audit-config-invalid"></a>
+### `CI_AUDIT_CONFIG_INVALID`
+**Meaning.** `.gstack/ci-audit.json` failed schema validation, had an unsupported `schema_version`, or included disallowed keys (exit 2). **Fix.** Fix the reported field or run `gstack-ci-audit init-config` to write a valid schema v1 file.
 
-**Meaning.** A registry glob escapes the repository (`..`, absolute, more than 64
-per list) or a command is not one line under 512 bytes.
+<a id="ci-audit-csv-invalid"></a>
+### `CI_AUDIT_CSV_INVALID`
+**Meaning.** A supplied provider billing CSV could not be parsed or missed required columns (exit 2). **Fix.** Export a fresh usage or invoice CSV from the provider console and confirm its header row.
 
-**Fix.** Repo-relative globs only; one line per command.
+<a id="ci-audit-csv-period-mismatch"></a>
+### `CI_AUDIT_CSV_PERIOD_MISMATCH`
+**Meaning.** The requested audit date window does not overlap the dates inside the supplied billing CSV (exit 2). **Fix.** Omit explicit date flags so the window aligns to the CSV automatically, or supply a CSV for that period.
 
-<a id="regen-stale"></a>
-### `REGEN_STALE`
+<a id="ci-audit-base-ref-missing"></a>
+### `CI_AUDIT_BASE_REF_MISSING`
+**Meaning.** `gstack-ci-audit diff` could not resolve its `--base` git ref, commonly in a depth-1 shallow CI checkout (exit 2). **Fix.** Run `git fetch --no-tags --depth=1 origin refs/heads/<branch>:refs/remotes/origin/<branch>` and rerun.
 
-**Meaning.** A registered output differs from what its command produces in a
-scratch `git worktree` of the current tree: the output is stale or hand-edited.
+<a id="ci-audit-unsafe-output-path"></a>
+### `CI_AUDIT_UNSAFE_OUTPUT_PATH`
+**Meaning.** The output or config path escaped the allowed directory, crossed a symlink, or pointed to a non-regular file (exit 2). **Fix.** Write reports inside the repository or an owned private directory without symlinks.
 
-**Fix.** Run the printed command (`gstack-regen write --only <id>` does it in
-place) and commit the outputs. Never hand-merge a generated file: on a conflict
-take either side, then regenerate.
+<a id="ci-audit-run-unavailable"></a>
+### `CI_AUDIT_RUN_UNAVAILABLE`
+**Meaning.** Live GitHub Actions runtime analysis (`run` / `cache`) is not available in this offline-first build (exit 2). **Fix.** Run `gstack-ci-audit static` or `gstack-ci-audit diff --base <ref>` offline, or upgrade gstack when runtime support is available.
 
-<a id="regen-command-failed"></a>
-### `REGEN_COMMAND_FAILED`
+<a id="ci-audit-gh-missing"></a>
+### `CI_AUDIT_GH_MISSING`
+**Meaning.** Neither `gh`, `GH_TOKEN`, nor `GITHUB_TOKEN` is available for GitHub API requests in `run` or `speed` (exit 3). **Fix.** Install `gh` and authenticate with `gh auth login`, or export `GH_TOKEN` / `GITHUB_TOKEN`.
 
-**Meaning.** A registered command exited non-zero in the scratch worktree.
+<a id="ci-audit-gh-unauthenticated"></a>
+### `CI_AUDIT_GH_UNAUTHENTICATED`
+**Meaning.** GitHub API credentials are missing or rejected (exit 3). **Fix.** Run `gh auth login` or export `GH_TOKEN` / `GITHUB_TOKEN` with read-only `actions: read` and `contents: read` access.
 
-**Fix.** Run it by hand in the repository and read its output; the scratch
-worktree has no `node_modules` of its own, so a command that needs them must
-reference the repository's (gstack's entries do through `bun run`).
+<a id="ci-audit-repo-not-found"></a>
+### `CI_AUDIT_REPO_NOT_FOUND`
+**Meaning.** The target repository was not found or the token lacks read access (exit 3). **Fix.** Check the `owner/repo` name and grant the token `actions: read` and `contents: read`.
 
-<a id="pregate-config-invalid"></a>
-### `PREGATE_CONFIG_INVALID`
+<a id="ci-audit-rate-limit-low"></a>
+### `CI_AUDIT_RATE_LIMIT_LOW`
+**Meaning.** Remaining GitHub API quota is below the uncached calls planned for this audit (exit 3). **Fix.** Wait for the reset timestamp and retry once (cached v2 job pages are reused automatically), or narrow scope with `--days`, `--runs 50`, or `--workflow <path>` (in CI with `GITHUB_TOKEN` 1,000/hr, prefer `--runs 50 --workflow <path>`).
 
-**Meaning.** `.gstack/pregate.json` has an unknown key, a wrong type, a glob
-that escapes the repository, a runner without `{files}`, or `secrets` in `warn`.
+<a id="ci-audit-gh-api-error"></a>
+### `CI_AUDIT_GH_API_ERROR`
+**Meaning.** The GitHub API returned an error during collection (exit 3). **Fix.** Check the HTTP status and `X-GitHub-Request-Id` printed on stderr, verify scopes, and rerun.
 
-**Fix.** `gstack-pregate validate`. `secrets` and required-lane obligations
-cannot be downgraded; every other check id in `warn` is honoured only from the
-base branch's copy.
+<a id="ci-audit-truncated"></a>
+### `CI_AUDIT_TRUNCATED`
+**Meaning.** History collection reached a call limit, deadline, or unsplittable 1-second burst so coverage is incomplete (exit 4). **Fix.** Raise `--max-list-calls`, `--max-job-calls`, or `--deadline-s`, or pass `--allow-partial` to accept a lower-bound report.
 
-<a id="pregate-secrets"></a>
-### `PREGATE_SECRETS`
+<a id="ci-audit-incomplete"></a>
+### `CI_AUDIT_INCOMPLETE`
+**Meaning.** Zero workflows could be parsed or a requested input source failed (exit 4). **Fix.** Repair the YAML syntax, size, or anchor errors printed on stderr, or pass `--allow-partial` if partial output is intended.
 
-**Meaning.** `gstack-redact` found a HIGH finding, or a MEDIUM finding in the
-`secret` category, in the lines this branch adds.
+<a id="ci-audit-internal"></a>
+### `CI_AUDIT_INTERNAL`
+**Meaning.** An unexpected internal error occurred; a redacted stack trace was saved under `$GSTACK_STATE_ROOT/projects/<slug>/ci-audit/error-*.log` (exit 70). **Fix.** Inspect the redacted trace log path on stderr and report the issue if reproducible.
 
-**Fix.** Rotate the credential, remove it from the added lines (history
-included), rerun. Not downgradable.
+## Porting & Migration CLI (`gstack-port`)
 
-<a id="pregate-strays"></a>
-### `PREGATE_STRAYS`
+<a id="port-slice-missing-parity"></a>
+### `PORT_SLICE_MISSING_PARITY` (exit 1)
 
-**Meaning.** A file was added at the repository root, in a new top-level
-directory, or under a scratch name (`zz-*`, `tmp*`, `scratch*`).
+**Meaning.** A port slice lacks required CI-run parity test coverage or skipped required parity files/arms. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-**Fix.** Delete or move it. An intentional root file goes in `strays.allow`.
+**Fix.** Add or run the listed required parity test files across every configured arm, then rerun gstack-port.
 
-<a id="pregate-literals"></a>
-### `PREGATE_LITERALS`
+<a id="port-slice-oversized"></a>
+### `PORT_SLICE_OVERSIZED` (exit 1)
 
-**Meaning.** A changed exported constant (or a named timeout/retry literal) still
-appears with its old value in a test file the branch did not update — nightly-
-and Heavy-only files included.
+**Meaning.** A port slice exceeds cap_source_lines after excluding test, fixture, and lockfile globs. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-**Fix.** Update every listed `file:line`, or keep the old value.
+**Fix.** Split the oversized unit into smaller reviewable slices at or below cap_source_lines and rerun.
 
-<a id="pregate-no-lane"></a>
-### `PREGATE_NO_LANE`
+<a id="port-slice-strict-mixed"></a>
+### `PORT_SLICE_STRICT_MIXED` (exit 1)
 
-**Meaning.** A touched file maps to no test through static imports, repo-path
-string literals, the `bin/<name>` → `test/<name>*.test.ts` convention or a
-`dependencies` declaration. That is a failure, not a pass.
+**Meaning.** A port slice mixes strict paths (shared code, lockfiles, CI workflows, migrations, or strict members) with non-strict port source files. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-**Fix.** Add a test that names the file, or declare its lane (an explicit `[]`
-for files with no behaviour, such as docs) in `.gstack/pregate.json`. `--explain`
-prints every mapping and why.
+**Fix.** Move the strict path changes into their own dedicated slice PR and rerun check-slice.
 
-<a id="pregate-lane-failed"></a>
-### `PREGATE_LANE_FAILED`
+<a id="port-slice-scc-oversized"></a>
+### `PORT_SLICE_SCC_OVERSIZED` (exit 1)
 
-**Meaning.** A local lane the touched files select exited non-zero under
-`set -o pipefail`, or reported zero tests (ZERO-RUN).
+**Meaning.** A strongly connected dependency cycle exceeds cap_source_lines and cannot be packed into one slice. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-**Fix.** Read the printed lane log, fix the failure, rerun
-`gstack-pregate --stage tests`. A `| tail`-hidden exit is still an exit.
+**Fix.** Break the dependency cycle at the suggested cycle_break edge with a thin interface slice first, then rerun plan.
 
-<a id="pregate-incomplete"></a>
-### `PREGATE_INCOMPLETE`
+<a id="port-slice-verify-failed"></a>
+### `PORT_SLICE_VERIFY_FAILED` (exit 1)
 
-**Meaning.** A check timed out, its tool is unavailable, repo commands were not
-allowed, or the working tree changed while the check ran. Incomplete is never
-pass and blocks publication.
+**Meaning.** Plan --verify could not find an order in which every slice passes verify_cmd and smoke_cmd under the source-line cap. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-**Fix.** Pass `--allow-repo-commands`, install the tool, raise `--timeout`, or
-keep the tree still, then rerun.
+**Fix.** Read the listed items and diagnostics, then split the named file further or add a plan_hints entry (co_land or land_after) and rerun plan --verify; the cap is never raised.
 
-<a id="pregate-stale"></a>
-### `PREGATE_STALE`
+<a id="port-status-warn"></a>
+### `PORT_STATUS_WARN` (exit 1)
 
-**Meaning.** `pregate.json` was recorded against a different working-tree
-fingerprint than the one being published (the final stamp, a regen, any edit).
+**Meaning.** Port status reported warnings (gap threshold, open-slice cap, stale refs, or unknown open count) under --strict-warnings. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-**Fix.** Rerun `gstack-pregate` after the final generation and stamp; Step 18
-refuses to write the ship receipt otherwise.
+**Fix.** Land open slices, refresh remote refs, or resolve the listed warnings before starting new trunk work.
 
-<a id="pregate-remote-uncleared"></a>
-### `PREGATE_REMOTE_UNCLEARED`
+<a id="port-sync-overdue"></a>
+### `PORT_SYNC_OVERDUE` (exit 1)
 
-**Meaning.** A `requires-remote` obligation (a platform lane this machine cannot
-run, named by `workflow.yml/job`) has no receipt.
+**Meaning.** Base-to-trunk sync lag exceeds limits.sync_hours while base has unmerged commits. (Side effects: `none`, recovery: `retry_after_sync`, max retries: 1.)
 
-**Fix.** Dispatch that job, then
-`gstack-pregate clear --remote <workflow.yml/job> --run-url <url>` (or
-`--bundle-lane <label>` from an evidence bundle). The ship receipt carries each
-obligation with its receipt.
+**Fix.** Run gstack-port sync --dry-run to preview conflicts, then sync trunk with base before continuing port work.
 
-<a id="issue-unreadable"></a>
-### `ISSUE_UNREADABLE`
+<a id="port-sync-conflicts"></a>
+### `PORT_SYNC_CONFLICTS` (exit 1)
 
-**Meaning.** An issue named by a `Fixes #N`/`Closes #N` trailer or `--issue N`
-could not be read through `gstack-issue-guard`.
+**Meaning.** Off-checkout base-to-trunk merge produced conflicts sorted by risk tier. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-**Fix.** Check `gh auth status` and the number. Until it reads, the link is
-rendered as `Refs #N`, never `Fixes`.
+**Fix.** Resolve the listed conflicts starting from Tier 1 (shared paths), or rerun with --materialize-conflicts on a clean trunk checkout.
 
-## Eval plans, lane ownership, evidence verification, the owner brief
+<a id="port-sync-raced"></a>
+### `PORT_SYNC_RACED` (exit 1)
 
-Codes printed by `bin/gstack-eval-plan`, `bin/gstack-lane-check`,
-`gstack-evidence verify`, `bin/gstack-owner-brief`, `bin/gstack-contributor-mode`
-and `bin/gstack-banned-terms` (plan E1–E3). Each ends an error line in
-parentheses; grep the code.
+**Meaning.** The target trunk ref moved concurrently before the compare-and-swap ref update completed. (Side effects: `none`, recovery: `retry_after_sync`, max retries: 2.)
 
-<a id="prereg-incomplete"></a>
-### `PREREG_INCOMPLETE`
+**Fix.** Fetch the updated trunk ref and rerun gstack-port sync against the latest commit.
 
-**Meaning.** `gstack-eval-plan prereg --check <file>` found a required
-preregistration section missing or empty: `## Bars`, `## Arms`, `## Decoys`,
-`## Stop rules` or `## Held-out exposure` (every held-out set the plan
-touches, its prior exposure and the reservation on it).
+<a id="port-multi-merge-base"></a>
+### `PORT_MULTI_MERGE_BASE` (exit 1)
 
-**Fix.** Fill the named sections before any priced call. A plan that cannot
-name its stop rule or its held-out exposure is not preregistered; the pilot
-refuses to start without a passing check.
+**Meaning.** Criss-cross merge history produced multiple merge bases between trunk and base. (Side effects: `none`, recovery: `ask_human`, max retries: 0.)
 
-<a id="eval-price-missing"></a>
-### `EVAL_PRICE_MISSING`
+**Fix.** Audit the listed merge-base commits manually and reconcile history before running automated sync.
 
-**Meaning.** An arm's model has no row in `lib/pricing.ts`, so the admission
-estimate would be `$0`, which the ledger would admit without limit.
+<a id="port-parity-failed"></a>
+### `PORT_PARITY_FAILED` (exit 1)
 
-**Fix.** Add the row from the provider's pricing page (USD per million tokens
-with `as_of`), or drop the arm. The table prices standard text tokens only;
-see the excluded billing categories in `lib/pricing.ts`.
+**Meaning.** Parity verification failed on one or more configured arms or test files. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-<a id="eval-dry-run-failed"></a>
-### `EVAL_DRY_RUN_FAILED`
+**Fix.** Inspect the redacted parity diff or test failure output, fix the divergence, and rerun verification.
 
-**Meaning.** The `$0` stub-model dry run over the real input file found a
-problem the priced run would have paid for: a row without the fields the
-prompt needs, an output budget too small for a reasoning model, or no retry
-prompt text.
+<a id="port-audit-survivors"></a>
+### `PORT_AUDIT_SURVIVORS` (exit 1)
 
-**Fix.** Repair the named rows or flags (`--output-budget`, `--retry-prompt`)
-and rerun `gstack-eval-plan dry-run`. The checklist it prints is the record
-the pilot requires.
+**Meaning.** One or more reachable injected mutants survived the parity suite. (Side effects: `state_root_only`, recovery: `fix_code`, max retries: 0.)
 
-<a id="eval-arms-unresolved"></a>
-### `EVAL_ARMS_UNRESOLVED`
+**Fix.** Add parity assertions that catch each surviving mutant ID and rerun gstack-port audit.
 
-**Meaning.** `gstack-models resolve --role eval-arms` produced no arm and the
-repo policy document fallback (`--policy-doc`, default the first of
-`docs/model-policy.md`, `MODEL_POLICY.md`, `docs/MODELS.md`) named no priced
-model.
+<a id="port-gap-regression"></a>
+### `PORT_GAP_REGRESSION` (exit 1)
 
-**Fix.** Pass `--arms <model,model>`, point `--policy-doc` at the document
-that lists the project's allowed models, or fix the model policy config.
+**Meaning.** A base-branch change introduced new refused calls not covered by the checked-in baseline. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-<a id="eval-budget-exhausted"></a>
-### `EVAL_BUDGET_EXHAUSTED`
+**Fix.** Port the newly added call or update the baseline through the configured acceptance policy.
 
-**Meaning.** The ledger refused the next reservation: spent + reserved +
-unknown charges + the estimate exceeds the cap (`SPEND_CAP_EXCEEDED`
-underneath). The run stops with status `budget_exhausted`; nothing is retried.
+<a id="port-gap-baseline-weakened"></a>
+### `PORT_GAP_BASELINE_WEAKENED` (exit 1)
 
-**Fix.** Read the spend table (`gstack-eval-plan pilot report`), settle or
-release the open attempts, then raise `--cap` on purpose or stop.
+**Meaning.** A change weakened the checked-in refused-call baseline by raising counts or adding unaccepted known-gap rows. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-<a id="lane-conflict"></a>
-### `LANE_CONFLICT`
+**Fix.** Restore the baseline counts or port the call so the capability gap only ratchets down.
 
-**Meaning.** `gstack-lane-check` found a planned file that an in-flight
-branch or pull request already changes; the line names the PR number, the
-branch and the hunk count.
+<a id="port-base-stale"></a>
+### `PORT_BASE_STALE` (exit 1)
 
-**Fix.** Give the file one owner: wait for that PR to merge, stack this lane
-on its branch, or drop the file from the plan. Two lanes editing one file is
-the merge-conflict incident the check exists to prevent.
+**Meaning.** The candidate or `--onto` commit is behind the live base branch beyond `limits.max_base_behind`. (Side effects: `none`, recovery: `retry_after_sync`, max retries: 1.)
 
-<a id="lane-ref-unavailable"></a>
-### `LANE_REF_UNAVAILABLE`
+**Fix.** Fetch and merge or rebase onto the latest base commit (`behind=0`), then rerun gstack-port.
 
-**Meaning.** A `--branch` or `--pr` could not be resolved: the ref is not
-fetched, or `gh` is missing or not logged in.
+<a id="port-slice-blob-revert"></a>
+### `PORT_SLICE_BLOB_REVERT` (exit 1)
 
-**Fix.** `git fetch origin <branch>`, or `gh auth status`. An unresolved lane
-is reported as such and never counted as clear.
+**Meaning.** A slice reverts a modified file to a superseded base blob, overwrites concurrent base edits from an unsynced trunk, or deletes a file changed on base. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-<a id="evidence-unverified"></a>
-### `EVIDENCE_UNVERIFIED`
+**Fix.** Recut the slice with `gstack-port cut` (3-way merge) against live base, or for an intentional revert add a `Port-Revert-Reason` trailer (and maintainer approval label in CI).
 
-**Meaning.** `gstack-evidence verify <bundle>` could not verify a lane claim
-on this machine: the committed tree differs from the bundle's, the recorded
-log is absent or its hash differs, or the probe was not rerun.
+<a id="port-slice-unexplained-delete"></a>
+### `PORT_SLICE_UNEXPLAINED_DELETE` (exit 1)
 
-**Fix.** Check out the bundle's commit and run `--rerun` to execute the lane
-command here, or treat the claim as an imported assertion that never counts
-toward gate reuse.
+**Meaning.** A slice deletes, renames out of coverage, or replaces with a symlink a test or guard file without an exact-path `Port-Delete-Reason` commit trailer (or deletes an unlisted plan path). (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-<a id="banned-term-found"></a>
-### `BANNED_TERM_FOUND`
+**Fix.** Restore the deleted test or guard file, or explain the exact repo-relative path in a `Port-Delete-Reason: <path> -- <reason>` commit trailer.
 
-**Meaning.** The diff adds a term listed in `.gstack/banned-terms.json`
-outside that term's `allowed_paths`. The finding names the term, the file and
-line, and the allowed locations.
+<a id="port-cut-conflict"></a>
+### `PORT_CUT_CONFLICT` (exit 1)
 
-**Fix.** Remove the term from the added line or move the text to an allowed
-path. `/review` and `/document-release` run this check on every diff.
+**Meaning.** Tree-level 3-way integration of the slice onto live base produced merge conflicts. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-<a id="banned-terms-invalid"></a>
-### `BANNED_TERMS_INVALID`
+**Fix.** Sync trunk with live base via `gstack-port sync`, refresh the plan if needed, and rerun `gstack-port cut`.
 
-**Meaning.** `.gstack/banned-terms.json` is not valid: `terms` must be a
-non-empty list of strings, and each `allowed_paths` entry must be a plain
-repo-relative glob (no `..`, no absolute path, no symlink escape).
+<a id="port-cut-predecessor-unlanded"></a>
+### `PORT_CUT_PREDECESSOR_UNLANDED` (exit 1)
 
-**Fix.** `gstack-banned-terms init` writes a commented example with every key
-at its default; `gstack-banned-terms validate` checks the file.
+**Meaning.** One or more prerequisite slices or earlier `file_parts` have not landed on the target base yet. (Side effects: `none`, recovery: `retry_after_sync`, max retries: 0.)
 
-<a id="contributor-source-unavailable"></a>
-### `CONTRIBUTOR_SOURCE_UNAVAILABLE`
+**Fix.** Land the listed predecessor slice(s) onto base first, or pass `--onto <predecessor-branch>` for a stacked local cut.
 
-**Meaning.** `gstack-contributor-mode detect` found no `maintainers` list in
-`.gstack/ship-policy.json` and could not ask the collaborators API (`gh`
-missing, not logged in, or no PR author resolvable), so the mode is off and
-`source=off` is recorded.
+<a id="port-gap-baseline-stale"></a>
+### `PORT_GAP_BASELINE_STALE` (exit 1)
 
-**Fix.** Add `maintainers` to the ship policy (the explicit list always wins),
-run `gh auth login`, or pass `--contributor` to force the mode for this review.
+**Meaning.** The checked-in refused-call baseline lists rows whose counts exceed the current codebase. (Side effects: `none`, recovery: `fix_code`, max retries: 0.)
 
-<a id="brief-input-missing"></a>
-### `BRIEF_INPUT_MISSING`
+**Fix.** Ratchet down the stale baseline rows to match the reduced refused-call counts.
 
-**Meaning.** `gstack-owner-brief render --out <dir>` needs `gate.json`,
-`decisions.jsonl` and `findings.jsonl` in the run directory; one is missing.
+<a id="port-usage"></a>
+### `PORT_USAGE` (exit 2)
 
-**Fix.** Reach the gate first (`gstack-autoplan next --out <dir>` until
-`gate_pending`); the brief renders what the gate wrote.
+**Meaning.** Invalid CLI arguments, incompatible flags, or conflicting --base vs config.base_branch. (Side effects: `none`, recovery: `fix_input`, max retries: 0.)
 
-<a id="draft-direction-unresolved"></a>
-### `DRAFT_DIRECTION_UNRESOLVED`
+**Fix.** Run gstack-port --help to check flags, or pass --override-base when intentionally targeting a different base ref.
 
-**Meaning.** The phase-close rewrite found a `draft direction stands until the
-owner decides` line whose decision id is still pending, so it was left as is.
+<a id="port-command-unavailable"></a>
+### `PORT_COMMAND_UNAVAILABLE` (exit 2)
 
-**Fix.** Answer the gate for that id, then rerun `gstack-owner-brief close`;
-only decided lines are rewritten, each to its chosen option and the date.
+**Meaning.** This gstack-port subcommand is not shipped in this release yet. (Side effects: `none`, recovery: `rerun_upgrade`, max retries: 0.)
 
-<a id="setup-crlf-repair"></a>
-### `warning: left <n> locally edited file(s) with CRLF line endings that gstack pins to LF`
+**Fix.** Run gstack-port --help for the commands this release ships, or run /gstack-upgrade.
 
-**Meaning.** Git for Windows checks out with `core.autocrlf=true`, so gstack's
-nested shell scripts (skill `bin/` helpers, the Claude hook shims,
-`lib/cso/images/*`, `scripts/app/*`) were written with CRLF until
-`.gitattributes` pinned them to LF (#3110). Git Bash runs them anyway, but a
-Linux bash reading the same checkout (a synced tree, WSL, a bind mount) fails
-with `set: pipefail: invalid option name`, and a hook that fails that way
-blocks the tool call it guards. Pulling the new rule does not fix existing
-copies, because git never rewrites a file whose content did not change. Setup
-finds those files with one `git ls-files --eol` pass and checks them out again
-as LF. It leaves a file you edited locally alone and names it in this warning.
-The same section covers `skipped the CRLF repair` (another setup held the
-install registry lock) and `the CRLF repair could not rewrite every file`.
+<a id="port-config-invalid"></a>
+### `PORT_CONFIG_INVALID` (exit 2)
 
-**Fix.** For edited files, stash and restore them; git writes them back with LF
-and keeps your edits:
+**Meaning.** .gstack/port.json or a referenced catalog failed strict schema validation. (Side effects: `none`, recovery: `fix_input`, max retries: 0.)
 
-```bash
-cd ~/.claude/skills/gstack && git stash && git stash pop
-```
+**Fix.** Fix the reported JSON pointer field or run gstack-port init-config --detect to generate a valid schema_version 1 config.
 
-If the repair was skipped, re-run `./setup` once the other setup finishes. If
-it failed, `git checkout -- . && ./setup` in the checkout discards local edits
-and rewrites every file. Use your install directory if it is not
-`~/.claude/skills/gstack` (`./setup --status` prints it). Expected result: the
-next `./setup` prints no CRLF warning.
+<a id="port-base-ref-missing"></a>
+### `PORT_BASE_REF_MISSING` (exit 2)
 
-## Field wave lane CD: pregate guards, regate, sealed output
+**Meaning.** The required base or trunk git ref could not be resolved locally. (Side effects: `none`, recovery: `fix_input`, max retries: 1.)
 
-<a id="pregate-guard-failed"></a>
-### `PREGATE_GUARD_FAILED`
+**Fix.** Fetch the base and trunk branches (git fetch --no-tags origin <base> <trunk>) or pass --base <ref> explicitly.
 
-**Meaning.** A guard from the base branch's `.gstack/pregate.json` (a repo
-command such as a serial-test manifest check or a CLI golden test) matched a
-file the branch touched and exited non-zero. Guards cover what the import graph
-cannot see: manifests, subprocess goldens, registries. They cannot be
-downgraded to warn.
+<a id="port-shallow-clone"></a>
+### `PORT_SHALLOW_CLONE` (exit 2)
 
-**Fix.** Read the guard's lines in the table (exit code, output tail, log path)
-and do what its `fix` line says, commit, then rerun
-`gstack-pregate run --allow-repo-commands`. A lane reports done only after this
-passes and carries the `PREGATE:` line in its handoff.
+**Meaning.** Repository is a shallow clone or partial clone with promisor remote and cannot prove merge-base or full history. (Side effects: `none`, recovery: `fix_input`, max retries: 1.)
 
-<a id="migration-collision"></a>
-### `MIGRATION_COLLISION`
+**Fix.** Fetch complete history (git fetch --unshallow or actions/checkout with fetch-depth: 0) before rerunning.
 
-**Meaning.** `gstack-pregate regate` read `migrations` (`dir`, `id`) from the
-base branch's `.gstack/ship-policy.json` and found a migration number this
-branch adds that the base branch already has, or that another open PR adds
-under a different file name. Both PRs would pass their own gates and the
-second merge would break the schema order. When the open-PR lookup cannot
-finish (`gh` missing or failing, 1000 open PRs, a PR whose file list GitHub
-truncates and cannot be fetched in full) the line says
-`MIGRATION_COLLISION: unknown (...)` and `REGATE: not-needed` is withheld.
+<a id="port-git-too-old"></a>
+### `PORT_GIT_TOO_OLD` (exit 2)
 
-**Fix.** Take the next free migration number when this PR is next to merge,
-rename the file and its id, commit, then rerun
-`gstack-pregate regate --against <gated-head> --bundle <file>`. The renamed
-migration is a code change, so the gate reruns.
+**Meaning.** Installed git version is older than required for off-checkout merge-tree operations. (Side effects: `none`, recovery: `fix_input`, max retries: 0.)
 
-<a id="sealed-output-refused"></a>
-### `SEALED_OUTPUT_REFUSED`
+**Fix.** Upgrade git to 2.38 or newer on this machine and rerun gstack-port.
 
-**Meaning.** The repo declares a `sealed` policy in `.gstack/pregate.json`
-(base branch ∪ the pushed commit) and a commit this push publishes adds a
-sealed path or transcript (binary, empty and later-deleted files included), or
-adds a line with a sealed-answer marker, a seed or a local home path, and the
-destination is public or its visibility is unknown (a new or unreadable
-repository counts as public). An unreadable or malformed sealed policy refuses
-too. The managed pre-push hook and `gstack-pregate sealed` print one line per
-finding: rule, `file[:line]`, commit. They never print the matched text.
+<a id="port-git-identity-missing"></a>
+### `PORT_GIT_IDENTITY_MISSING` (exit 2)
 
-**Fix.** Remove the output from every published commit before the branch
-reaches the public repository (a later commit that deletes it still publishes
-it). A reviewed false positive gets one line in the base branch's
-`.gstack/sealed-allow.tsv`: `rule<TAB>path<TAB>sha<TAB>reason`. A private
-destination sets `"visibility": "private"` under `sealed` in the base branch's
-`.gstack/pregate.json`. Capy's pull-request tool may not run local hooks, so
-run `gstack-pregate sealed` yourself before any push or PR creation.
+**Meaning.** Git committer identity (GIT_COMMITTER_IDENT) is not configured for creating sync commits. (Side effects: `none`, recovery: `fix_input`, max retries: 0.)
 
-<a id="eval-gate-unpriced"></a>
-### `EVAL_GATE_UNPRICED`
+**Fix.** Configure git user.name and user.email (or GIT_COMMITTER_NAME/GIT_COMMITTER_EMAIL) before rerunning sync.
 
-**Meaning.** `gstack-eval-plan price-gate` found no call-plan file for the paid
-gate: no `--plan-file`, no `price_file` in the base branch's
-`.gstack/pregate.json`, or the file has no `GSTACK_EVAL_CALLS` lines. (A
-declared `price_file` missing from HEAD is `EVAL_PLAN_STALE`, not this.) A gate whose cost is unknown cannot
-be approved as priced.
+<a id="port-dirty-worktree"></a>
+### `PORT_DIRTY_WORKTREE` (exit 2)
 
-**Fix.** The consuming repo commits a call-plan file in the format of
-[docs/eval-calls.md](eval-calls.md) and names it in `price_file`. Only when the
-owner accepts an unpriced gate, rerun with `--allow-unpriced "<reason>"`: it
-exits 0, prints `GATE_UNPRICED_OVERRIDE: <reason> (owner-authorized override;
-not authorization to spend)` and records the reason in the receipt.
+**Meaning.** The checkout has uncommitted or untracked changes where a clean worktree is required. (Side effects: `none`, recovery: `fix_input`, max retries: 0.)
 
-<a id="eval-gate-over-cap"></a>
-### `EVAL_GATE_OVER_CAP`
+**Fix.** Commit, stash, or discard local changes before rerunning with --materialize-conflicts.
 
-**Meaning.** The gate's priced total is above `--cap-usd`, or one call's
-reservation (its share of the input plus `max_out_tokens`) is above `--cap-usd`,
-or above `--smoke-cap-usd` for a `scope=smoke` row. A provider refuses a
-reservation the cap cannot hold, so the run would fail after spending.
+<a id="port-trunk-checked-out"></a>
+### `PORT_TRUNK_CHECKED_OUT` (exit 2)
 
-**Fix.** Cut questions, arms or `max_out_tokens` in the call plan and
-regenerate it, or raise the cap deliberately with the owner. Never split calls
-to slip under it.
+**Meaning.** Refused to update the trunk branch ref because it is currently checked out in a worktree. (Side effects: `none`, recovery: `fix_input`, max retries: 0.)
 
-<a id="eval-plan-stale"></a>
-### `EVAL_PLAN_STALE`
+**Fix.** Fast-forward that checkout explicitly with git merge --ff-only <candidate_sha> or switch it off the trunk branch first.
 
-**Meaning.** The call-plan file prices something other than what is being
-approved: its `GSTACK_EVAL_GATE` command is not the exact `--gate` string, its
-`GSTACK_EVAL_HEAD` is behind HEAD with files other than the plan file changed
-since, an input's sha256 at HEAD differs from its `GSTACK_EVAL_INPUT` line, or
-the base policy's `price_file` is not in the HEAD commit. `--allow-unpriced`
-does not override it.
+<a id="port-unsafe-path"></a>
+### `PORT_UNSAFE_PATH` (exit 2)
 
-**Fix.** Regenerate the plan file at HEAD for the exact gate command (the
-repo's own producer), commit it, and rerun `gstack-eval-plan price-gate`.
+**Meaning.** A configured or requested path escapes the repository/state root or traverses a symlink. (Side effects: `none`, recovery: `fix_input`, max retries: 0.)
 
-<a id="plan-sections-invalid"></a>
-### `PLAN_SECTIONS_INVALID`
+**Fix.** Use a repo-relative path without parent traversal or symlinks and rerun gstack-port.
 
-**Meaning.** `gstack-autoplan next` reviews only the plan's `## Implementation
-plan` section and keeps the `## Review record` private, so the plan needs
-exactly one non-empty Implementation plan section followed by one Review record
-section, both outside code fences. A plan with neither heading is wrapped
-automatically; one heading alone, duplicate or reversed headings, or an empty
-section is refused before anything is written. The error names the problem.
+<a id="port-unsafe-ci-event"></a>
+### `PORT_UNSAFE_CI_EVENT` (exit 2)
 
-**Fix.** Add the missing heading, or rerun the first `next` with `--scaffold`:
-it writes `<out>/plan-source.md` with the missing heading added, reviews that
-copy and prints `SCAFFOLDED:`. Your plan file is never edited. Duplicate,
-reversed or empty sections are ambiguous and must be fixed by hand.
+**Meaning.** Refused to execute candidate-code adapter commands under an elevated CI event (pull_request_target or workflow_run). (Side effects: `none`, recovery: `fix_input`, max retries: 0.)
 
-<a id="plan-amend-pending"></a>
-### `PLAN_AMEND_PENDING`
+**Fix.** Move candidate-code runners (check-slice --run-parity, sync, audit) to an unprivileged pull_request job with read-only permissions.
 
-**Meaning.** The owner accepted at least one plan change at the gate (each was
-printed as an `APPLY:` line), and the run's plan has not absorbed it, so a rerun
-would review the old plan. `next` refuses until every accepted change is
-incorporated or withdrawn; `export` refuses a `complete` run with one pending.
+<a id="port-untrusted-receipt"></a>
+### `PORT_UNTRUSTED_RECEIPT` (exit 2)
 
-**Fix.** Edit the plan, then `gstack-autoplan revise --out <dir> --plan <file>
---incorporates <decision id,...>`. `revise` binds each named id to the old and
-new Implementation-plan hashes and refuses when the Implementation plan did
-not change; an id you do not name stays pending. To drop an accepted change
-instead, `gstack-autoplan revise --out <dir> --withdraw <decision id>` records
-the withdrawal in the journal.
+**Meaning.** Refused a slice parity receipt that is tracked inside the candidate commit or fails tree OID binding. (Side effects: `none`, recovery: `fix_input`, max retries: 0.)
 
-<a id="amendment-unknown"></a>
-### `AMENDMENT_UNKNOWN`
+**Fix.** Generate receipts under $GSTACK_STATE_ROOT via check-slice --run-parity instead of committing receipts into the PR tree.
 
-**Meaning.** `gstack-autoplan revise --incorporates` or `--withdraw` named a
-decision id that is not a pending amendment: the owner never accepted it as a
-plan change at the gate (for example a gate answered before gstack recorded
-amendments), or it was already incorporated or withdrawn. Nothing was changed.
+<a id="port-audit-resume-mismatch"></a>
+### `PORT_AUDIT_RESUME_MISMATCH` (exit 2)
 
-**Fix.** Name only the ids the refusal lists after `pending:`. With none
-pending, revise without `--incorporates`:
-`gstack-autoplan revise --out <dir> --plan <file>`.
+**Meaning.** The audit journal to resume does not match the current tree OID, config hash, catalog hash, or mutant ID set. (Side effects: `none`, recovery: `fix_input`, max retries: 0.)
 
-<a id="gstack-version-changed"></a>
-### `GSTACK_VERSION_CHANGED`
+**Fix.** Start a fresh gstack-port audit run without --resume, or pass --resume <run_id> matching the exact inputs.
 
-**Meaning.** `run.json.gstack_version` names a different gstack than the one
-running. For an older run (or one written before the field existed) this is a
-notice: the command journals `gstack_version_changed`, runs the forward
-migrations (for example rewriting decision ids minted before 1.91.95) and
-continues. For a run written by a newer gstack the command refuses, because an
-older runner cannot know the newer state.
+<a id="port-tolerance-wildcard"></a>
+### `PORT_TOLERANCE_WILDCARD` (exit 2)
 
-**Fix.** Nothing for the notice. For the refusal, upgrade gstack
-(`bin/gstack-upgrade`) on this machine and rerun the command.
+**Meaning.** Parity tolerances may not use global wildcards or overlapping field rules. (Side effects: `none`, recovery: `fix_input`, max retries: 0.)
 
-<a id="artifact-gate-unsettled"></a>
-### `ARTIFACT_GATE_UNSETTLED`
+**Fix.** Scope each parity tolerance to an explicit case file and non-overlapping JSON field path.
 
-**Meaning.** `gstack-artifact validate` found a run whose status is `complete`
-while an approval item of its last gate revision is still pending, or an
-accepted plan change (`run.json.amendments`) is still pending. The runner never
-writes that state; it comes from a hand edit or an older runner.
+<a id="port-commands-disabled"></a>
+### `PORT_COMMANDS_DISABLED` (exit 3)
 
-**Fix.** Answer the gate with `gstack-autoplan answer` until no approval is
-pending, and `revise --incorporates` or `--withdraw` each pending amendment.
+**Meaning.** Repository adapter commands are disabled by default and require explicit opt-in. (Side effects: `none`, recovery: `ask_human`, max retries: 0.)
+
+**Fix.** Ask the user before rerunning with --allow-repo-commands after reviewing the exact argv tuple to execute.
+
+<a id="port-sync-locked"></a>
+### `PORT_SYNC_LOCKED` (exit 3)
+
+**Meaning.** Another gstack-port sync process currently holds the per-trunk lock. (Side effects: `none`, recovery: `retry_after_lock`, max retries: 2.)
+
+**Fix.** Wait for the active sync process to finish before rerunning gstack-port sync.
+
+<a id="port-sync-push-rejected"></a>
+### `PORT_SYNC_PUSH_REJECTED` (exit 3)
+
+**Meaning.** Fast-forward push of the verified candidate commit to the remote trunk branch was rejected. (Side effects: `none`, recovery: `retry_after_sync`, max retries: 2.)
+
+**Fix.** Fetch the remote trunk branch and rerun gstack-port sync so the candidate includes the latest remote commits.
+
+<a id="port-adapter-failed"></a>
+### `PORT_ADAPTER_FAILED` (exit 3)
+
+**Meaning.** A configured adapter command (setup_cmd, build_cmd, deps_cmd, gap_cmd, or mutants_cmd) exited non-zero. (Side effects: `local_worktree_only`, recovery: `fix_code`, max retries: 1.)
+
+**Fix.** Inspect the redacted adapter output, fix the command or environment prerequisite, and rerun.
+
+<a id="port-adapter-timeout"></a>
+### `PORT_ADAPTER_TIMEOUT` (exit 3)
+
+**Meaning.** An adapter command exceeded its timeout and its process group was terminated. (Side effects: `local_worktree_only`, recovery: `fix_input`, max retries: 1.)
+
+**Fix.** Optimize the adapter command or raise commands.timeout_ms in .gstack/port.json before rerunning.
+
+<a id="port-audit-baseline-failed"></a>
+### `PORT_AUDIT_BASELINE_FAILED` (exit 3)
+
+**Meaning.** The unmodified baseline failed setup, build, or parity tests before any mutant was injected. (Side effects: `state_root_only`, recovery: `fix_code`, max retries: 0.)
+
+**Fix.** Make the baseline parity suite pass on the reported arm and file before running gstack-port audit.
+
+<a id="port-base-fetch-failed"></a>
+### `PORT_BASE_FETCH_FAILED` (exit 3)
+
+**Meaning.** Failed to fetch the configured remote base branch before evaluating or cutting a slice. (Side effects: `none`, recovery: `retry_after_sync`, max retries: 1.)
+
+**Fix.** Verify remote connectivity and branch name, then rerun gstack-port (or pass `--no-fetch` locally when offline).
+
+<a id="port-parity-harness-failed"></a>
+### `PORT_PARITY_HARNESS_FAILED` (exit 3)
+
+**Meaning.** The parity runner harness crashed or failed to emit a valid envelope before comparing product bytes. (Side effects: `none`, recovery: `fix_code`, max retries: 1.)
+
+**Fix.** Repair the parity runner invocation or artifact directory setup and rerun.
+
+<a id="port-audit-incomplete"></a>
+### `PORT_AUDIT_INCOMPLETE` (exit 4)
+
+**Meaning.** Mutation audit coverage is incomplete due to stale, unbuildable, timed-out, or zero reachable mutants. (Side effects: `state_root_only`, recovery: `fix_code`, max retries: 0.)
+
+**Fix.** Update stale or unbuildable mutant definitions so every expected mutant ID cleanly executes and reconciles.
+
+<a id="port-adapter-output-cap"></a>
+### `PORT_ADAPTER_OUTPUT_CAP` (exit 4)
+
+**Meaning.** Adapter stdout or stderr exceeded commands.max_output_bytes so output was terminated and withheld. (Side effects: `none`, recovery: `fix_input`, max retries: 0.)
+
+**Fix.** Reduce adapter log verbosity or raise commands.max_output_bytes (or pass --max-output-bytes up to 128 MiB) and rerun.
+
+<a id="port-slice-uncountable-source"></a>
+### `PORT_SLICE_UNCOUNTABLE_SOURCE` (exit 4)
+
+**Meaning.** A byte-binary file under port_paths or shared_paths cannot be line-counted for slice cap enforcement. (Side effects: `none`, recovery: `fix_input`, max retries: 0.)
+
+**Fix.** Convert UTF-16/binary source to UTF-8 text or explicitly classify intentional binary assets under paths.fixture_globs or paths.binary_source_allow_globs.
+
+<a id="port-internal"></a>
+### `PORT_INTERNAL` (exit 70)
+
+**Meaning.** Gstack-port encountered an unexpected internal error and wrote a redacted trace log under the state root. (Side effects: `state_root_only`, recovery: `inspect_trace`, max retries: 0.)
+
+**Fix.** Inspect the redacted error trace locator printed to stderr and file a bug report if reproducible.
+
+## Uninstall
+
+### `gstack-uninstall: refusing to delete <folder>: <checkout> has uncommitted changes` (or `has commits no remote-tracking branch contains`, `registers the locked worktree <path>`)
+
+`gstack-uninstall` checks every folder it is about to delete (each host's gstack install, global and project-local, the gstack-made Claude per-skill folders, and `~/.gstack`) before it removes anything. A git checkout inside one of them holds work that exists nowhere else, so the uninstall stopped with exit 2 and removed nothing. The variants `is a git checkout git cannot read`, `has a status git cannot read`, `has a history git cannot read` and `has worktrees git cannot list (gstack-uninstall needs git 2.36 or later)` mean git could not prove the checkout is safe to delete; for the last one, upgrade git to 2.36 or later.
+
+Fix: commit and push that checkout's work, or move the checkout out of `<folder>`. Unlock a locked worktree with `git worktree unlock <path>` if you want it gone. Then re-run `gstack-uninstall`. Checkouts under the current repo's `.gstack-worktrees/` have their own check, which `--force-worktrees` relaxes; this one has no override. [docs/uninstall.md](uninstall.md#option-1-run-the-uninstall-script)
+
+### `gstack-uninstall: refusing to delete <folder>: it holds <path>, which this uninstall keeps`
+
+`<folder>` is a folder the uninstall would delete (a gstack install, or the current repo's `.gstack/` or `.gstack-worktrees/`), and `<path>` is state this run promised to keep: with `--keep-state`, `~/.gstack`, your state root, or the current repo's `.gstack/` or `.gstack-worktrees/`; without it, a state root selected by `GSTACK_STATE_ROOT`, `GSTACK_HOME`, `GSTACK_STATE_DIR` or `CLAUDE_PLUGIN_DATA`, in which case the line ends with `(selected by <VAR>)`. The usual causes are running `gstack-uninstall --keep-state` from inside the gstack checkout itself, or a state root relocated inside the repo's `.gstack/` or `.gstack-worktrees/`.
+
+Fix: re-run with `--keep-state`, run `gstack-uninstall` from outside `<folder>` (for example `cd ~ && ~/.claude/skills/gstack/bin/gstack-uninstall --keep-state`), or move `<path>` out of `<folder>` first. [docs/uninstall.md](uninstall.md#option-1-run-the-uninstall-script)
+
+---
+
+## Moved crew and automation anchors
+
+Crew, pre-gate, ship-queue, receipt, token-budget, unattended-artifact, and
+field-wave troubleshooting sections moved to
+[crew/docs/troubleshooting.md](../crew/docs/troubleshooting.md). These
+compatibility anchors redirect older gstack installs and saved logs to the
+matching section in the crew guide.
+
+<!-- gstack:moved-crew-anchors:start -->
+<a id="amendment-not-settleable"></a>[`amendment-not-settleable`](../crew/docs/troubleshooting.md#amendment-not-settleable) · <a id="amendment-unknown"></a>[`amendment-unknown`](../crew/docs/troubleshooting.md#amendment-unknown) · <a id="answer-by-required"></a>[`answer-by-required`](../crew/docs/troubleshooting.md#answer-by-required) · <a id="approval-citation-missing"></a>[`approval-citation-missing`](../crew/docs/troubleshooting.md#approval-citation-missing) · <a id="approval-class-found"></a>[`approval-class-found`](../crew/docs/troubleshooting.md#approval-class-found) · <a id="approval-classes-invalid"></a>[`approval-classes-invalid`](../crew/docs/troubleshooting.md#approval-classes-invalid)
+
+<a id="approval-diff-unreadable"></a>[`approval-diff-unreadable`](../crew/docs/troubleshooting.md#approval-diff-unreadable) · <a id="approval-import-unanswered"></a>[`approval-import-unanswered`](../crew/docs/troubleshooting.md#approval-import-unanswered) · <a id="approval-record-invalid"></a>[`approval-record-invalid`](../crew/docs/troubleshooting.md#approval-record-invalid) · <a id="approval-record-no-branch"></a>[`approval-record-no-branch`](../crew/docs/troubleshooting.md#approval-record-no-branch) · <a id="approval-record-secret"></a>[`approval-record-secret`](../crew/docs/troubleshooting.md#approval-record-secret) · <a id="approval-record-unavailable"></a>[`approval-record-unavailable`](../crew/docs/troubleshooting.md#approval-record-unavailable)
+
+<a id="approval-record-write-failed"></a>[`approval-record-write-failed`](../crew/docs/troubleshooting.md#approval-record-write-failed) · <a id="approval-ruling-run-open"></a>[`approval-ruling-run-open`](../crew/docs/troubleshooting.md#approval-ruling-run-open) · <a id="approval-source-unavailable"></a>[`approval-source-unavailable`](../crew/docs/troubleshooting.md#approval-source-unavailable) · <a id="archive-gh-read-failed"></a>[`archive-gh-read-failed`](../crew/docs/troubleshooting.md#archive-gh-read-failed) · <a id="archive-policy-unreadable"></a>[`archive-policy-unreadable`](../crew/docs/troubleshooting.md#archive-policy-unreadable) · <a id="archive-pr-not-merged"></a>[`archive-pr-not-merged`](../crew/docs/troubleshooting.md#archive-pr-not-merged)
+
+<a id="archive-pr-state-unknown"></a>[`archive-pr-state-unknown`](../crew/docs/troubleshooting.md#archive-pr-state-unknown) · <a id="archive-reads-stale"></a>[`archive-reads-stale`](../crew/docs/troubleshooting.md#archive-reads-stale) · <a id="archive-reads-unparsed"></a>[`archive-reads-unparsed`](../crew/docs/troubleshooting.md#archive-reads-unparsed) · <a id="archive-thread-mismatch"></a>[`archive-thread-mismatch`](../crew/docs/troubleshooting.md#archive-thread-mismatch) · <a id="arg-limit"></a>[`arg-limit`](../crew/docs/troubleshooting.md#arg-limit) · <a id="artifact-count-mismatch"></a>[`artifact-count-mismatch`](../crew/docs/troubleshooting.md#artifact-count-mismatch)
+
+<a id="artifact-dangling-ref"></a>[`artifact-dangling-ref`](../crew/docs/troubleshooting.md#artifact-dangling-ref) · <a id="artifact-dependency-cycle"></a>[`artifact-dependency-cycle`](../crew/docs/troubleshooting.md#artifact-dependency-cycle) · <a id="artifact-duplicate-id"></a>[`artifact-duplicate-id`](../crew/docs/troubleshooting.md#artifact-duplicate-id) · <a id="artifact-gate-unsettled"></a>[`artifact-gate-unsettled`](../crew/docs/troubleshooting.md#artifact-gate-unsettled) · <a id="artifact-guard-line-missing"></a>[`artifact-guard-line-missing`](../crew/docs/troubleshooting.md#artifact-guard-line-missing) · <a id="artifact-invalid-json"></a>[`artifact-invalid-json`](../crew/docs/troubleshooting.md#artifact-invalid-json)
+
+<a id="artifact-journal-mismatch"></a>[`artifact-journal-mismatch`](../crew/docs/troubleshooting.md#artifact-journal-mismatch) · <a id="artifact-machine-path"></a>[`artifact-machine-path`](../crew/docs/troubleshooting.md#artifact-machine-path) · <a id="artifact-malformed-jsonl"></a>[`artifact-malformed-jsonl`](../crew/docs/troubleshooting.md#artifact-malformed-jsonl) · <a id="artifact-missing"></a>[`artifact-missing`](../crew/docs/troubleshooting.md#artifact-missing) · <a id="artifact-not-autoplan-run"></a>[`artifact-not-autoplan-run`](../crew/docs/troubleshooting.md#artifact-not-autoplan-run) · <a id="artifact-owner-words"></a>[`artifact-owner-words`](../crew/docs/troubleshooting.md#artifact-owner-words)
+
+<a id="artifact-path-escape"></a>[`artifact-path-escape`](../crew/docs/troubleshooting.md#artifact-path-escape) · <a id="artifact-public-target-exists"></a>[`artifact-public-target-exists`](../crew/docs/troubleshooting.md#artifact-public-target-exists) · <a id="artifact-reviewer-missing"></a>[`artifact-reviewer-missing`](../crew/docs/troubleshooting.md#artifact-reviewer-missing) · <a id="artifact-run-interrupted"></a>[`artifact-run-interrupted`](../crew/docs/troubleshooting.md#artifact-run-interrupted) · <a id="artifact-schema"></a>[`artifact-schema`](../crew/docs/troubleshooting.md#artifact-schema) · <a id="artifact-stale"></a>[`artifact-stale`](../crew/docs/troubleshooting.md#artifact-stale)
+
+<a id="artifact-unbound-id"></a>[`artifact-unbound-id`](../crew/docs/troubleshooting.md#artifact-unbound-id) · <a id="artifact-unsupported-version"></a>[`artifact-unsupported-version`](../crew/docs/troubleshooting.md#artifact-unsupported-version) · <a id="attempt-mismatch"></a>[`attempt-mismatch`](../crew/docs/troubleshooting.md#attempt-mismatch) · <a id="auq-substance-panel"></a>[`auq-substance-panel`](../crew/docs/troubleshooting.md#auq-substance-panel) · <a id="backstop-freeze-stands"></a>[`backstop-freeze-stands`](../crew/docs/troubleshooting.md#backstop-freeze-stands) · <a id="backstop-red-frozen"></a>[`backstop-red-frozen`](../crew/docs/troubleshooting.md#backstop-red-frozen)
+
+<a id="banned-term-found"></a>[`banned-term-found`](../crew/docs/troubleshooting.md#banned-term-found) · <a id="banned-terms-invalid"></a>[`banned-terms-invalid`](../crew/docs/troubleshooting.md#banned-terms-invalid) · <a id="base-contains-head"></a>[`base-contains-head`](../crew/docs/troubleshooting.md#base-contains-head) · <a id="base-red-pause-expired"></a>[`base-red-pause-expired`](../crew/docs/troubleshooting.md#base-red-pause-expired) · <a id="base-red-repro-error"></a>[`base-red-repro-error`](../crew/docs/troubleshooting.md#base-red-repro-error) · <a id="base-red-unconfigured"></a>[`base-red-unconfigured`](../crew/docs/troubleshooting.md#base-red-unconfigured)
+
+<a id="base-red-unnamed"></a>[`base-red-unnamed`](../crew/docs/troubleshooting.md#base-red-unnamed) · <a id="base-red-wait-timeout"></a>[`base-red-wait-timeout`](../crew/docs/troubleshooting.md#base-red-wait-timeout) · <a id="brief-input-missing"></a>[`brief-input-missing`](../crew/docs/troubleshooting.md#brief-input-missing) · <a id="budget-cap-reached"></a>[`budget-cap-reached`](../crew/docs/troubleshooting.md#budget-cap-reached) · <a id="budget-check-skipped"></a>[`budget-check-skipped`](../crew/docs/troubleshooting.md#budget-check-skipped) · <a id="budget-ledger-invalid"></a>[`budget-ledger-invalid`](../crew/docs/troubleshooting.md#budget-ledger-invalid)
+
+<a id="budget-meter-unavailable"></a>[`budget-meter-unavailable`](../crew/docs/troubleshooting.md#budget-meter-unavailable) · <a id="budget-reading-missing"></a>[`budget-reading-missing`](../crew/docs/troubleshooting.md#budget-reading-missing) · <a id="budget-reading-rejected"></a>[`budget-reading-rejected`](../crew/docs/troubleshooting.md#budget-reading-rejected) · <a id="captain-brief-incomplete"></a>[`captain-brief-incomplete`](../crew/docs/troubleshooting.md#captain-brief-incomplete) · <a id="captain-brief-will-reopen"></a>[`captain-brief-will-reopen`](../crew/docs/troubleshooting.md#captain-brief-will-reopen) · <a id="cause-provider-stall"></a>[`cause-provider-stall`](../crew/docs/troubleshooting.md#cause-provider-stall)
+
+<a id="ceo-only-after-init"></a>[`ceo-only-after-init`](../crew/docs/troubleshooting.md#ceo-only-after-init) · <a id="ceo-only-conflict"></a>[`ceo-only-conflict`](../crew/docs/troubleshooting.md#ceo-only-conflict) · <a id="ceo-only-no-gate"></a>[`ceo-only-no-gate`](../crew/docs/troubleshooting.md#ceo-only-no-gate) · <a id="changelog-duplicate-heading"></a>[`changelog-duplicate-heading`](../crew/docs/troubleshooting.md#changelog-duplicate-heading) · <a id="changelog-fragment-invalid"></a>[`changelog-fragment-invalid`](../crew/docs/troubleshooting.md#changelog-fragment-invalid) · <a id="changelog-section-missing"></a>[`changelog-section-missing`](../crew/docs/troubleshooting.md#changelog-section-missing)
+
+<a id="changelog-top-mismatch"></a>[`changelog-top-mismatch`](../crew/docs/troubleshooting.md#changelog-top-mismatch) · <a id="checkpoint-invalid"></a>[`checkpoint-invalid`](../crew/docs/troubleshooting.md#checkpoint-invalid) · <a id="checkpoint-overlap"></a>[`checkpoint-overlap`](../crew/docs/troubleshooting.md#checkpoint-overlap) · <a id="checkpoint-target-exists"></a>[`checkpoint-target-exists`](../crew/docs/troubleshooting.md#checkpoint-target-exists) · <a id="choice-id-mismatch"></a>[`choice-id-mismatch`](../crew/docs/troubleshooting.md#choice-id-mismatch) · <a id="choice-page-leak"></a>[`choice-page-leak`](../crew/docs/troubleshooting.md#choice-page-leak)
+
+<a id="ci-carry-rerun-malformed"></a>[`ci-carry-rerun-malformed`](../crew/docs/troubleshooting.md#ci-carry-rerun-malformed) · <a id="ci-carry-tree-log-unbound"></a>[`ci-carry-tree-log-unbound`](../crew/docs/troubleshooting.md#ci-carry-tree-log-unbound) · <a id="ci-superseded"></a>[`ci-superseded`](../crew/docs/troubleshooting.md#ci-superseded) · <a id="collect-same-family"></a>[`collect-same-family`](../crew/docs/troubleshooting.md#collect-same-family) · <a id="consensus-missing"></a>[`consensus-missing`](../crew/docs/troubleshooting.md#consensus-missing) · <a id="contributor-source-unavailable"></a>[`contributor-source-unavailable`](../crew/docs/troubleshooting.md#contributor-source-unavailable)
+
+<a id="cost-unknown"></a>[`cost-unknown`](../crew/docs/troubleshooting.md#cost-unknown) · <a id="decision-trail-start-required"></a>[`decision-trail-start-required`](../crew/docs/troubleshooting.md#decision-trail-start-required) · <a id="detector-corpora-stale"></a>[`detector-corpora-stale`](../crew/docs/troubleshooting.md#detector-corpora-stale) · <a id="docs-audit-blocked"></a>[`docs-audit-blocked`](../crew/docs/troubleshooting.md#docs-audit-blocked) · <a id="docs-result-invalid"></a>[`docs-result-invalid`](../crew/docs/troubleshooting.md#docs-result-invalid) · <a id="docs-run-folder-missing"></a>[`docs-run-folder-missing`](../crew/docs/troubleshooting.md#docs-run-folder-missing)
+
+<a id="draft-direction-unresolved"></a>[`draft-direction-unresolved`](../crew/docs/troubleshooting.md#draft-direction-unresolved) · <a id="eval-arm-duplicate"></a>[`eval-arm-duplicate`](../crew/docs/troubleshooting.md#eval-arm-duplicate) · <a id="eval-arms-unresolved"></a>[`eval-arms-unresolved`](../crew/docs/troubleshooting.md#eval-arms-unresolved) · <a id="eval-budget-exhausted"></a>[`eval-budget-exhausted`](../crew/docs/troubleshooting.md#eval-budget-exhausted) · <a id="eval-dry-run-failed"></a>[`eval-dry-run-failed`](../crew/docs/troubleshooting.md#eval-dry-run-failed) · <a id="eval-gate-over-cap"></a>[`eval-gate-over-cap`](../crew/docs/troubleshooting.md#eval-gate-over-cap)
+
+<a id="eval-gate-unpriced"></a>[`eval-gate-unpriced`](../crew/docs/troubleshooting.md#eval-gate-unpriced) · <a id="eval-judge-unchecked"></a>[`eval-judge-unchecked`](../crew/docs/troubleshooting.md#eval-judge-unchecked) · <a id="eval-model-denied"></a>[`eval-model-denied`](../crew/docs/troubleshooting.md#eval-model-denied) · <a id="eval-model-generation-unresolved"></a>[`eval-model-generation-unresolved`](../crew/docs/troubleshooting.md#eval-model-generation-unresolved) · <a id="eval-model-old-generation"></a>[`eval-model-old-generation`](../crew/docs/troubleshooting.md#eval-model-old-generation) · <a id="eval-models-invalid"></a>[`eval-models-invalid`](../crew/docs/troubleshooting.md#eval-models-invalid)
+
+<a id="eval-plan-stale"></a>[`eval-plan-stale`](../crew/docs/troubleshooting.md#eval-plan-stale) · <a id="eval-price-missing"></a>[`eval-price-missing`](../crew/docs/troubleshooting.md#eval-price-missing) · <a id="eval-quick-look-no-number"></a>[`eval-quick-look-no-number`](../crew/docs/troubleshooting.md#eval-quick-look-no-number) · <a id="eval-report-no-answer-only"></a>[`eval-report-no-answer-only`](../crew/docs/troubleshooting.md#eval-report-no-answer-only) · <a id="eval-report-no-gstack-row"></a>[`eval-report-no-gstack-row`](../crew/docs/troubleshooting.md#eval-report-no-gstack-row) · <a id="eval-report-third-model-unnamed"></a>[`eval-report-third-model-unnamed`](../crew/docs/troubleshooting.md#eval-report-third-model-unnamed)
+
+<a id="eval-aa-failed"></a>[`eval-aa-failed`](../crew/docs/troubleshooting.md#eval-aa-failed) · <a id="eval-aa-inconclusive"></a>[`eval-aa-inconclusive`](../crew/docs/troubleshooting.md#eval-aa-inconclusive) · <a id="eval-grader-lock-invalid"></a>[`eval-grader-lock-invalid`](../crew/docs/troubleshooting.md#eval-grader-lock-invalid) · <a id="eval-grader-tampered"></a>[`eval-grader-tampered`](../crew/docs/troubleshooting.md#eval-grader-tampered) · <a id="eval-report-unplanted-zero"></a>[`eval-report-unplanted-zero`](../crew/docs/troubleshooting.md#eval-report-unplanted-zero) · <a id="eval-selftest-failed"></a>[`eval-selftest-failed`](../crew/docs/troubleshooting.md#eval-selftest-failed) · <a id="eval-selftest-inconclusive"></a>[`eval-selftest-inconclusive`](../crew/docs/troubleshooting.md#eval-selftest-inconclusive) · <a id="eval-stage0-unproven"></a>[`eval-stage0-unproven`](../crew/docs/troubleshooting.md#eval-stage0-unproven) · <a id="evidence-bundle-invalid"></a>[`evidence-bundle-invalid`](../crew/docs/troubleshooting.md#evidence-bundle-invalid) · <a id="evidence-identity-unknown"></a>[`evidence-identity-unknown`](../crew/docs/troubleshooting.md#evidence-identity-unknown) · <a id="evidence-too-large"></a>[`evidence-too-large`](../crew/docs/troubleshooting.md#evidence-too-large) · <a id="evidence-unverified"></a>[`evidence-unverified`](../crew/docs/troubleshooting.md#evidence-unverified)
+
+<a id="execution-unknown"></a>[`execution-unknown`](../crew/docs/troubleshooting.md#execution-unknown) · <a id="failure-cause-newer"></a>[`failure-cause-newer`](../crew/docs/troubleshooting.md#failure-cause-newer) · <a id="fetch-rerun-blocked"></a>[`fetch-rerun-blocked`](../crew/docs/troubleshooting.md#fetch-rerun-blocked) · <a id="fetch-rerun-spent"></a>[`fetch-rerun-spent`](../crew/docs/troubleshooting.md#fetch-rerun-spent) · <a id="fetch-violation"></a>[`fetch-violation`](../crew/docs/troubleshooting.md#fetch-violation) · <a id="first-use-no-private-drive"></a>[`first-use-no-private-drive`](../crew/docs/troubleshooting.md#first-use-no-private-drive)
+
+<a id="first-use-plan-unready"></a>[`first-use-plan-unready`](../crew/docs/troubleshooting.md#first-use-plan-unready) · <a id="first-use-play-spec-incomplete"></a>[`first-use-play-spec-incomplete`](../crew/docs/troubleshooting.md#first-use-play-spec-incomplete) · <a id="first-use-record-invalid"></a>[`first-use-record-invalid`](../crew/docs/troubleshooting.md#first-use-record-invalid) · <a id="first-use-refused"></a>[`first-use-refused`](../crew/docs/troubleshooting.md#first-use-refused) · <a id="first-use-same-family"></a>[`first-use-same-family`](../crew/docs/troubleshooting.md#first-use-same-family) · <a id="fix-check-open"></a>[`fix-check-open`](../crew/docs/troubleshooting.md#fix-check-open)
+
+<a id="gate-ahead-attempt-invalid"></a>[`gate-ahead-attempt-invalid`](../crew/docs/troubleshooting.md#gate-ahead-attempt-invalid) · <a id="gate-finding-open-unattended"></a>[`gate-finding-open-unattended`](../crew/docs/troubleshooting.md#gate-finding-open-unattended) · <a id="gate-owner-reply-mismatch"></a>[`gate-owner-reply-mismatch`](../crew/docs/troubleshooting.md#gate-owner-reply-mismatch) · <a id="gate-rec-stale"></a>[`gate-rec-stale`](../crew/docs/troubleshooting.md#gate-rec-stale) · <a id="gate-reply-unparsed"></a>[`gate-reply-unparsed`](../crew/docs/troubleshooting.md#gate-reply-unparsed) · <a id="gate-reuse-not-eligible"></a>[`gate-reuse-not-eligible`](../crew/docs/troubleshooting.md#gate-reuse-not-eligible)
+
+<a id="gate-rev-stale"></a>[`gate-rev-stale`](../crew/docs/troubleshooting.md#gate-rev-stale) · <a id="grant-spent"></a>[`grant-spent`](../crew/docs/troubleshooting.md#grant-spent) · <a id="grant-unknown"></a>[`grant-unknown`](../crew/docs/troubleshooting.md#grant-unknown) · <a id="gstack-version-changed"></a>[`gstack-version-changed`](../crew/docs/troubleshooting.md#gstack-version-changed) · <a id="guard-enforced"></a>[`guard-enforced`](../crew/docs/troubleshooting.md#guard-enforced) · <a id="guard-not-installed"></a>[`guard-not-installed`](../crew/docs/troubleshooting.md#guard-not-installed)
+
+<a id="handoff-pin-moved"></a>[`handoff-pin-moved`](../crew/docs/troubleshooting.md#handoff-pin-moved) · <a id="headroom-alarm"></a>[`headroom-alarm`](../crew/docs/troubleshooting.md#headroom-alarm) · <a id="history-policy-violation"></a>[`history-policy-violation`](../crew/docs/troubleshooting.md#history-policy-violation) · <a id="history-read-failed"></a>[`history-read-failed`](../crew/docs/troubleshooting.md#history-read-failed) · <a id="issue-links-missing"></a>[`issue-links-missing`](../crew/docs/troubleshooting.md#issue-links-missing) · <a id="issue-lookup-failed"></a>[`issue-lookup-failed`](../crew/docs/troubleshooting.md#issue-lookup-failed)
+
+<a id="issue-unreadable"></a>[`issue-unreadable`](../crew/docs/troubleshooting.md#issue-unreadable) · <a id="lane-conflict"></a>[`lane-conflict`](../crew/docs/troubleshooting.md#lane-conflict) · <a id="lane-ref-unavailable"></a>[`lane-ref-unavailable`](../crew/docs/troubleshooting.md#lane-ref-unavailable) · <a id="meter-scope-parent"></a>[`meter-scope-parent`](../crew/docs/troubleshooting.md#meter-scope-parent) · <a id="migration-collision"></a>[`migration-collision`](../crew/docs/troubleshooting.md#migration-collision) · <a id="model-family-conflict"></a>[`model-family-conflict`](../crew/docs/troubleshooting.md#model-family-conflict)
+
+<a id="office-hours-probe-refused"></a>[`office-hours-probe-refused`](../crew/docs/troubleshooting.md#office-hours-probe-refused) · <a id="outside-runner-unavailable"></a>[`outside-runner-unavailable`](../crew/docs/troubleshooting.md#outside-runner-unavailable) · <a id="outside-voice-record-withheld"></a>[`outside-voice-record-withheld`](../crew/docs/troubleshooting.md#outside-voice-record-withheld) · <a id="overlay-wrong-answer"></a>[`overlay-wrong-answer`](../crew/docs/troubleshooting.md#overlay-wrong-answer) · <a id="owner-reply-required"></a>[`owner-reply-required`](../crew/docs/troubleshooting.md#owner-reply-required) · <a id="paid-case-several-owners"></a>[`paid-case-several-owners`](../crew/docs/troubleshooting.md#paid-case-several-owners) · <a id="pass-rates-unknown-flag"></a>[`pass-rates-unknown-flag`](../crew/docs/troubleshooting.md#pass-rates-unknown-flag) · <a id="phase-not-awaiting"></a>[`phase-not-awaiting`](../crew/docs/troubleshooting.md#phase-not-awaiting) · <a id="plan-amend-pending"></a>[`plan-amend-pending`](../crew/docs/troubleshooting.md#plan-amend-pending)
+
+<a id="plan-exempt-unknown"></a>[`plan-exempt-unknown`](../crew/docs/troubleshooting.md#plan-exempt-unknown) · <a id="plan-not-approved"></a>[`plan-not-approved`](../crew/docs/troubleshooting.md#plan-not-approved) · <a id="plan-record-missing"></a>[`plan-record-missing`](../crew/docs/troubleshooting.md#plan-record-missing) · <a id="plan-sections-invalid"></a>[`plan-sections-invalid`](../crew/docs/troubleshooting.md#plan-sections-invalid) · <a id="plan-store-unavailable"></a>[`plan-store-unavailable`](../crew/docs/troubleshooting.md#plan-store-unavailable) · <a id="plan-unresolved"></a>[`plan-unresolved`](../crew/docs/troubleshooting.md#plan-unresolved)
+
+<a id="policy-containment"></a>[`policy-containment`](../crew/docs/troubleshooting.md#policy-containment) · <a id="policy-exists"></a>[`policy-exists`](../crew/docs/troubleshooting.md#policy-exists) · <a id="policy-floor-above-stable"></a>[`policy-floor-above-stable`](../crew/docs/troubleshooting.md#policy-floor-above-stable) · <a id="policy-gstack-too-old"></a>[`policy-gstack-too-old`](../crew/docs/troubleshooting.md#policy-gstack-too-old) · <a id="policy-invalid"></a>[`policy-invalid`](../crew/docs/troubleshooting.md#policy-invalid) · <a id="policy-source-unavailable"></a>[`policy-source-unavailable`](../crew/docs/troubleshooting.md#policy-source-unavailable)
+
+<a id="pr-round-cap"></a>[`pr-round-cap`](../crew/docs/troubleshooting.md#pr-round-cap) · <a id="pr-shots-identical"></a>[`pr-shots-identical`](../crew/docs/troubleshooting.md#pr-shots-identical) · <a id="pr-shots-input-not-found"></a>[`pr-shots-input-not-found`](../crew/docs/troubleshooting.md#pr-shots-input-not-found) · <a id="pr-shots-input-refused"></a>[`pr-shots-input-refused`](../crew/docs/troubleshooting.md#pr-shots-input-refused) · <a id="pr-shots-render-failed"></a>[`pr-shots-render-failed`](../crew/docs/troubleshooting.md#pr-shots-render-failed) · <a id="pregate-config-invalid"></a>[`pregate-config-invalid`](../crew/docs/troubleshooting.md#pregate-config-invalid)
+
+<a id="pregate-environment"></a>[`pregate-environment`](../crew/docs/troubleshooting.md#pregate-environment) · <a id="pregate-gstack-too-old"></a>[`pregate-gstack-too-old`](../crew/docs/troubleshooting.md#pregate-gstack-too-old) · <a id="pregate-guard-failed"></a>[`pregate-guard-failed`](../crew/docs/troubleshooting.md#pregate-guard-failed) · <a id="pregate-head-policy-loosens"></a>[`pregate-head-policy-loosens`](../crew/docs/troubleshooting.md#pregate-head-policy-loosens) · <a id="pregate-incomplete"></a>[`pregate-incomplete`](../crew/docs/troubleshooting.md#pregate-incomplete) · <a id="pregate-lane-failed"></a>[`pregate-lane-failed`](../crew/docs/troubleshooting.md#pregate-lane-failed)
+
+<a id="pregate-literals"></a>[`pregate-literals`](../crew/docs/troubleshooting.md#pregate-literals) · <a id="pregate-no-lane"></a>[`pregate-no-lane`](../crew/docs/troubleshooting.md#pregate-no-lane) · <a id="pregate-no-lane-own-policy"></a>[`pregate-no-lane-own-policy`](../crew/docs/troubleshooting.md#pregate-no-lane-own-policy) · <a id="pregate-no-policy"></a>[`pregate-no-policy`](../crew/docs/troubleshooting.md#pregate-no-policy) · <a id="pregate-pin-refused"></a>[`pregate-pin-refused`](../crew/docs/troubleshooting.md#pregate-pin-refused) · <a id="pregate-receipt-invalid"></a>[`pregate-receipt-invalid`](../crew/docs/troubleshooting.md#pregate-receipt-invalid)
+
+<a id="pregate-remote-uncleared"></a>[`pregate-remote-uncleared`](../crew/docs/troubleshooting.md#pregate-remote-uncleared) · <a id="pregate-secrets"></a>[`pregate-secrets`](../crew/docs/troubleshooting.md#pregate-secrets) · <a id="pregate-stale"></a>[`pregate-stale`](../crew/docs/troubleshooting.md#pregate-stale) · <a id="pregate-stalled"></a>[`pregate-stalled`](../crew/docs/troubleshooting.md#pregate-stalled) · <a id="pregate-strays"></a>[`pregate-strays`](../crew/docs/troubleshooting.md#pregate-strays) · <a id="pregate-time-limit-hit"></a>[`pregate-time-limit-hit`](../crew/docs/troubleshooting.md#pregate-time-limit-hit)
+
+<a id="pregate-diff-guard"></a>[`pregate-diff-guard`](../crew/docs/troubleshooting.md#pregate-diff-guard) · <a id="pregate-timing-assertion"></a>[`pregate-timing-assertion`](../crew/docs/troubleshooting.md#pregate-timing-assertion) · <a id="prereg-diagnostic-untested"></a>[`prereg-diagnostic-untested`](../crew/docs/troubleshooting.md#prereg-diagnostic-untested) · <a id="prereg-incomplete"></a>[`prereg-incomplete`](../crew/docs/troubleshooting.md#prereg-incomplete) · <a id="prereg-no-gstack-arm"></a>[`prereg-no-gstack-arm`](../crew/docs/troubleshooting.md#prereg-no-gstack-arm) · <a id="preregistration-not-ancestor"></a>[`preregistration-not-ancestor`](../crew/docs/troubleshooting.md#preregistration-not-ancestor) · <a id="push-git-failed"></a>[`push-git-failed`](../crew/docs/troubleshooting.md#push-git-failed)
+
+<a id="push-refused"></a>[`push-refused`](../crew/docs/troubleshooting.md#push-refused) · <a id="push-rejected"></a>[`push-rejected`](../crew/docs/troubleshooting.md#push-rejected) · <a id="queue-base-red-no-train"></a>[`queue-base-red-no-train`](../crew/docs/troubleshooting.md#queue-base-red-no-train) · <a id="queue-base-unfetched"></a>[`queue-base-unfetched`](../crew/docs/troubleshooting.md#queue-base-unfetched) · <a id="queue-gate-disposition"></a>[`queue-gate-disposition`](../crew/docs/troubleshooting.md#queue-gate-disposition) · <a id="queue-gate-missing"></a>[`queue-gate-missing`](../crew/docs/troubleshooting.md#queue-gate-missing)
+
+<a id="queue-land-base-busy"></a>[`queue-land-base-busy`](../crew/docs/troubleshooting.md#queue-land-base-busy) · <a id="queue-land-checks"></a>[`queue-land-checks`](../crew/docs/troubleshooting.md#queue-land-checks) · <a id="queue-land-conflict"></a>[`queue-land-conflict`](../crew/docs/troubleshooting.md#queue-land-conflict) · <a id="queue-land-drift"></a>[`queue-land-drift`](../crew/docs/troubleshooting.md#queue-land-drift) · <a id="queue-land-locked"></a>[`queue-land-locked`](../crew/docs/troubleshooting.md#queue-land-locked) · <a id="queue-land-merged-checks"></a>[`queue-land-merged-checks`](../crew/docs/troubleshooting.md#queue-land-merged-checks)
+
+<a id="queue-land-not-clean"></a>[`queue-land-not-clean`](../crew/docs/troubleshooting.md#queue-land-not-clean) · <a id="queue-land-pin-moved"></a>[`queue-land-pin-moved`](../crew/docs/troubleshooting.md#queue-land-pin-moved) · <a id="queue-land-stamped"></a>[`queue-land-stamped`](../crew/docs/troubleshooting.md#queue-land-stamped) · <a id="queue-land-unverified"></a>[`queue-land-unverified`](../crew/docs/troubleshooting.md#queue-land-unverified) · <a id="queue-not-ready"></a>[`queue-not-ready`](../crew/docs/troubleshooting.md#queue-not-ready) · <a id="queue-plan-mismatch"></a>[`queue-plan-mismatch`](../crew/docs/troubleshooting.md#queue-plan-mismatch)
+
+<a id="queue-post-merge-red"></a>[`queue-post-merge-red`](../crew/docs/troubleshooting.md#queue-post-merge-red) · <a id="queue-proof-missing"></a>[`queue-proof-missing`](../crew/docs/troubleshooting.md#queue-proof-missing) · <a id="queue-ready-note-unpushed"></a>[`queue-ready-note-unpushed`](../crew/docs/troubleshooting.md#queue-ready-note-unpushed) · <a id="queue-receipt-base-mismatch"></a>[`queue-receipt-base-mismatch`](../crew/docs/troubleshooting.md#queue-receipt-base-mismatch) · <a id="queue-receipt-conditional"></a>[`queue-receipt-conditional`](../crew/docs/troubleshooting.md#queue-receipt-conditional) · <a id="queue-receipt-depth-raised"></a>[`queue-receipt-depth-raised`](../crew/docs/troubleshooting.md#queue-receipt-depth-raised)
+
+<a id="queue-receipt-exception-invalid"></a>[`queue-receipt-exception-invalid`](../crew/docs/troubleshooting.md#queue-receipt-exception-invalid) · <a id="queue-receipt-missing"></a>[`queue-receipt-missing`](../crew/docs/troubleshooting.md#queue-receipt-missing) · <a id="queue-receipt-stale"></a>[`queue-receipt-stale`](../crew/docs/troubleshooting.md#queue-receipt-stale) · <a id="queue-receipt-targeted-missing"></a>[`queue-receipt-targeted-missing`](../crew/docs/troubleshooting.md#queue-receipt-targeted-missing) · <a id="queue-screen-not-run"></a>[`queue-screen-not-run`](../crew/docs/troubleshooting.md#queue-screen-not-run) · <a id="queue-screen-red"></a>[`queue-screen-red`](../crew/docs/troubleshooting.md#queue-screen-red)
+
+<a id="queue-screen-stale-ref"></a>[`queue-screen-stale-ref`](../crew/docs/troubleshooting.md#queue-screen-stale-ref) · <a id="queue-stale"></a>[`queue-stale`](../crew/docs/troubleshooting.md#queue-stale) · <a id="queue-stamp-not-stamp-only"></a>[`queue-stamp-not-stamp-only`](../crew/docs/troubleshooting.md#queue-stamp-not-stamp-only) · <a id="queue-train-base-red"></a>[`queue-train-base-red`](../crew/docs/troubleshooting.md#queue-train-base-red) · <a id="queue-train-bisect-capped"></a>[`queue-train-bisect-capped`](../crew/docs/troubleshooting.md#queue-train-bisect-capped) · <a id="queue-train-conflict"></a>[`queue-train-conflict`](../crew/docs/troubleshooting.md#queue-train-conflict)
+
+<a id="queue-train-dispatch-unknown"></a>[`queue-train-dispatch-unknown`](../crew/docs/troubleshooting.md#queue-train-dispatch-unknown) · <a id="queue-train-doctor-findings"></a>[`queue-train-doctor-findings`](../crew/docs/troubleshooting.md#queue-train-doctor-findings) · <a id="queue-train-free-red"></a>[`queue-train-free-red`](../crew/docs/troubleshooting.md#queue-train-free-red) · <a id="queue-train-frozen"></a>[`queue-train-frozen`](../crew/docs/troubleshooting.md#queue-train-frozen) · <a id="queue-train-incomplete"></a>[`queue-train-incomplete`](../crew/docs/troubleshooting.md#queue-train-incomplete) · <a id="queue-train-init-refused"></a>[`queue-train-init-refused`](../crew/docs/troubleshooting.md#queue-train-init-refused)
+
+<a id="queue-train-land-method"></a>[`queue-train-land-method`](../crew/docs/troubleshooting.md#queue-train-land-method) · <a id="queue-train-moved"></a>[`queue-train-moved`](../crew/docs/troubleshooting.md#queue-train-moved) · <a id="queue-train-off"></a>[`queue-train-off`](../crew/docs/troubleshooting.md#queue-train-off) · <a id="queue-train-pending"></a>[`queue-train-pending`](../crew/docs/troubleshooting.md#queue-train-pending) · <a id="queue-train-prefix-invalid"></a>[`queue-train-prefix-invalid`](../crew/docs/troubleshooting.md#queue-train-prefix-invalid) · <a id="queue-train-rebuild-refused"></a>[`queue-train-rebuild-refused`](../crew/docs/troubleshooting.md#queue-train-rebuild-refused)
+
+<a id="queue-train-red"></a>[`queue-train-red`](../crew/docs/troubleshooting.md#queue-train-red) · <a id="queue-train-red-on-main"></a>[`queue-train-red-on-main`](../crew/docs/troubleshooting.md#queue-train-red-on-main) · <a id="queue-train-spend-cap"></a>[`queue-train-spend-cap`](../crew/docs/troubleshooting.md#queue-train-spend-cap) · <a id="queue-train-stack-red"></a>[`queue-train-stack-red`](../crew/docs/troubleshooting.md#queue-train-stack-red) · <a id="queue-train-stale"></a>[`queue-train-stale`](../crew/docs/troubleshooting.md#queue-train-stale) · <a id="queue-train-stamp-mismatch"></a>[`queue-train-stamp-mismatch`](../crew/docs/troubleshooting.md#queue-train-stamp-mismatch)
+
+<a id="queue-train-tree-mismatch"></a>[`queue-train-tree-mismatch`](../crew/docs/troubleshooting.md#queue-train-tree-mismatch) · <a id="queue-train-unattributed"></a>[`queue-train-unattributed`](../crew/docs/troubleshooting.md#queue-train-unattributed) · <a id="queue-train-unstamped"></a>[`queue-train-unstamped`](../crew/docs/troubleshooting.md#queue-train-unstamped) · <a id="queue-train-untrusted"></a>[`queue-train-untrusted`](../crew/docs/troubleshooting.md#queue-train-untrusted) · <a id="queue-train-waiting"></a>[`queue-train-waiting`](../crew/docs/troubleshooting.md#queue-train-waiting) · <a id="queue-verify-mismatch"></a>[`queue-verify-mismatch`](../crew/docs/troubleshooting.md#queue-verify-mismatch)
+
+<a id="queue-wave-conflict"></a>[`queue-wave-conflict`](../crew/docs/troubleshooting.md#queue-wave-conflict) · <a id="queue-wave-dependent"></a>[`queue-wave-dependent`](../crew/docs/troubleshooting.md#queue-wave-dependent) · <a id="queue-wave-duplicate"></a>[`queue-wave-duplicate`](../crew/docs/troubleshooting.md#queue-wave-duplicate) · <a id="queue-wave-moved"></a>[`queue-wave-moved`](../crew/docs/troubleshooting.md#queue-wave-moved) · <a id="queue-wave-not-merged"></a>[`queue-wave-not-merged`](../crew/docs/troubleshooting.md#queue-wave-not-merged) · <a id="queue-wave-size"></a>[`queue-wave-size`](../crew/docs/troubleshooting.md#queue-wave-size)
+
+<a id="queue-wave-unknown"></a>[`queue-wave-unknown`](../crew/docs/troubleshooting.md#queue-wave-unknown) · <a id="ready-screen-choice-required"></a>[`ready-screen-choice-required`](../crew/docs/troubleshooting.md#ready-screen-choice-required) · <a id="reality-receipt-missing"></a>[`reality-receipt-missing`](../crew/docs/troubleshooting.md#reality-receipt-missing) · <a id="reality-receipt-unresolved"></a>[`reality-receipt-unresolved`](../crew/docs/troubleshooting.md#reality-receipt-unresolved) · <a id="reality-row-missing"></a>[`reality-row-missing`](../crew/docs/troubleshooting.md#reality-row-missing) · <a id="receipt-abandoned-refused"></a>[`receipt-abandoned-refused`](../crew/docs/troubleshooting.md#receipt-abandoned-refused)
+
+<a id="receipt-blocker-open"></a>[`receipt-blocker-open`](../crew/docs/troubleshooting.md#receipt-blocker-open) · <a id="receipt-carry-pregate-stale"></a>[`receipt-carry-pregate-stale`](../crew/docs/troubleshooting.md#receipt-carry-pregate-stale) · <a id="receipt-carry-product-changed"></a>[`receipt-carry-product-changed`](../crew/docs/troubleshooting.md#receipt-carry-product-changed) · <a id="receipt-carry-recheck"></a>[`receipt-carry-recheck`](../crew/docs/troubleshooting.md#receipt-carry-recheck) · <a id="receipt-carry-refused"></a>[`receipt-carry-refused`](../crew/docs/troubleshooting.md#receipt-carry-refused) · <a id="receipt-carry-scoped-review"></a>[`receipt-carry-scoped-review`](../crew/docs/troubleshooting.md#receipt-carry-scoped-review)
+
+<a id="receipt-carry-tree-mismatch"></a>[`receipt-carry-tree-mismatch`](../crew/docs/troubleshooting.md#receipt-carry-tree-mismatch) · <a id="receipt-docs-audit-read"></a>[`receipt-docs-audit-read`](../crew/docs/troubleshooting.md#receipt-docs-audit-read) · <a id="receipt-git-too-old"></a>[`receipt-git-too-old`](../crew/docs/troubleshooting.md#receipt-git-too-old) · <a id="receipt-invalid"></a>[`receipt-invalid`](../crew/docs/troubleshooting.md#receipt-invalid) · <a id="receipt-missing"></a>[`receipt-missing`](../crew/docs/troubleshooting.md#receipt-missing) · <a id="receipt-prose-mismatch"></a>[`receipt-prose-mismatch`](../crew/docs/troubleshooting.md#receipt-prose-mismatch)
+
+<a id="receipt-public-repo"></a>[`receipt-public-repo`](../crew/docs/troubleshooting.md#receipt-public-repo) · <a id="recover-api-unavailable"></a>[`recover-api-unavailable`](../crew/docs/troubleshooting.md#recover-api-unavailable) · <a id="recover-decrypt-failed"></a>[`recover-decrypt-failed`](../crew/docs/troubleshooting.md#recover-decrypt-failed) · <a id="recover-exists"></a>[`recover-exists`](../crew/docs/troubleshooting.md#recover-exists) · <a id="recover-gone"></a>[`recover-gone`](../crew/docs/troubleshooting.md#recover-gone) · <a id="regen-command-failed"></a>[`regen-command-failed`](../crew/docs/troubleshooting.md#regen-command-failed)
+
+<a id="regen-containment"></a>[`regen-containment`](../crew/docs/troubleshooting.md#regen-containment) · <a id="regen-deps-missing"></a>[`regen-deps-missing`](../crew/docs/troubleshooting.md#regen-deps-missing) · <a id="regen-registry-invalid"></a>[`regen-registry-invalid`](../crew/docs/troubleshooting.md#regen-registry-invalid) · <a id="regen-stale"></a>[`regen-stale`](../crew/docs/troubleshooting.md#regen-stale) · <a id="release-stamp-empty"></a>[`release-stamp-empty`](../crew/docs/troubleshooting.md#release-stamp-empty) · <a id="release-stamp-invalid"></a>[`release-stamp-invalid`](../crew/docs/troubleshooting.md#release-stamp-invalid)
+
+<a id="repo-commands-not-allowed"></a>[`repo-commands-not-allowed`](../crew/docs/troubleshooting.md#repo-commands-not-allowed) · <a id="restamp-conflict"></a>[`restamp-conflict`](../crew/docs/troubleshooting.md#restamp-conflict) · <a id="restamp-merge-conflict"></a>[`restamp-merge-conflict`](../crew/docs/troubleshooting.md#restamp-merge-conflict) · <a id="restamp-not-staged"></a>[`restamp-not-staged`](../crew/docs/troubleshooting.md#restamp-not-staged) · <a id="restamp-output-outside-allowed"></a>[`restamp-output-outside-allowed`](../crew/docs/troubleshooting.md#restamp-output-outside-allowed) · <a id="restamp-predecessor-moved"></a>[`restamp-predecessor-moved`](../crew/docs/troubleshooting.md#restamp-predecessor-moved)
+
+<a id="restamp-release-tool-failed"></a>[`restamp-release-tool-failed`](../crew/docs/troubleshooting.md#restamp-release-tool-failed) · <a id="restamp-unstaged-edits"></a>[`restamp-unstaged-edits`](../crew/docs/troubleshooting.md#restamp-unstaged-edits) · <a id="restamp-version-source"></a>[`restamp-version-source`](../crew/docs/troubleshooting.md#restamp-version-source) · <a id="result-findings-missing"></a>[`result-findings-missing`](../crew/docs/troubleshooting.md#result-findings-missing) · <a id="result-receipt-missing"></a>[`result-receipt-missing`](../crew/docs/troubleshooting.md#result-receipt-missing) · <a id="review-diff-too-large"></a>[`review-diff-too-large`](../crew/docs/troubleshooting.md#review-diff-too-large)
+
+<a id="review-diff-unreadable"></a>[`review-diff-unreadable`](../crew/docs/troubleshooting.md#review-diff-unreadable) · <a id="review-exclude-keep-too-large"></a>[`review-exclude-keep-too-large`](../crew/docs/troubleshooting.md#review-exclude-keep-too-large) · <a id="review-exclude-reference"></a>[`review-exclude-reference`](../crew/docs/troubleshooting.md#review-exclude-reference) · <a id="review-loop-exception-invalid"></a>[`review-loop-exception-invalid`](../crew/docs/troubleshooting.md#review-loop-exception-invalid) · <a id="review-plan-stopped"></a>[`review-plan-stopped`](../crew/docs/troubleshooting.md#review-plan-stopped) · <a id="review-scope-input"></a>[`review-scope-input`](../crew/docs/troubleshooting.md#review-scope-input)
+
+<a id="review-scope-ledger"></a>[`review-scope-ledger`](../crew/docs/troubleshooting.md#review-scope-ledger) · <a id="review-scope-range"></a>[`review-scope-range`](../crew/docs/troubleshooting.md#review-scope-range) · <a id="review-status-mismatch"></a>[`review-status-mismatch`](../crew/docs/troubleshooting.md#review-status-mismatch) · <a id="route-bounded-refused"></a>[`route-bounded-refused`](../crew/docs/troubleshooting.md#route-bounded-refused) · <a id="route-mechanical-refused"></a>[`route-mechanical-refused`](../crew/docs/troubleshooting.md#route-mechanical-refused) · <a id="route-sidecar-refused"></a>[`route-sidecar-refused`](../crew/docs/troubleshooting.md#route-sidecar-refused)
+
+<a id="run-locked"></a>[`run-locked`](../crew/docs/troubleshooting.md#run-locked) · <a id="run-not-initialized"></a>[`run-not-initialized`](../crew/docs/troubleshooting.md#run-not-initialized) · <a id="sealed-output-refused"></a>[`sealed-output-refused`](../crew/docs/troubleshooting.md#sealed-output-refused) · <a id="security-finding-in-body"></a>[`security-finding-in-body`](../crew/docs/troubleshooting.md#security-finding-in-body) · <a id="shadow-before-answer"></a>[`shadow-before-answer`](../crew/docs/troubleshooting.md#shadow-before-answer) · <a id="ship-base-red-fixer"></a>[`ship-base-red-fixer`](../crew/docs/troubleshooting.md#ship-base-red-fixer)
+
+<a id="ship-run-abandon-refused"></a>[`ship-run-abandon-refused`](../crew/docs/troubleshooting.md#ship-run-abandon-refused) · <a id="ship-run-record-unreadable"></a>[`ship-run-record-unreadable`](../crew/docs/troubleshooting.md#ship-run-record-unreadable) · <a id="sink-flush-failed"></a>[`sink-flush-failed`](../crew/docs/troubleshooting.md#sink-flush-failed) · <a id="spend-cap-exceeded"></a>[`spend-cap-exceeded`](../crew/docs/troubleshooting.md#spend-cap-exceeded) · <a id="stable-release-unknown"></a>[`stable-release-unknown`](../crew/docs/troubleshooting.md#stable-release-unknown) · <a id="state-matrix-incomplete"></a>[`state-matrix-incomplete`](../crew/docs/troubleshooting.md#state-matrix-incomplete)
+
+<a id="stop-unbound"></a>[`stop-unbound`](../crew/docs/troubleshooting.md#stop-unbound) · <a id="tasks-supersede-refused"></a>[`tasks-supersede-refused`](../crew/docs/troubleshooting.md#tasks-supersede-refused) · <a id="ubi-attach-unknown"></a>[`ubi-attach-unknown`](../crew/docs/troubleshooting.md#ubi-attach-unknown) · <a id="ubi-create-unknown"></a>[`ubi-create-unknown`](../crew/docs/troubleshooting.md#ubi-create-unknown) · <a id="ubi-recovery-required"></a>[`ubi-recovery-required`](../crew/docs/troubleshooting.md#ubi-recovery-required) · <a id="ubi-recovery-unavailable"></a>[`ubi-recovery-unavailable`](../crew/docs/troubleshooting.md#ubi-recovery-unavailable)
+
+<a id="ubi-sink-invalid"></a>[`ubi-sink-invalid`](../crew/docs/troubleshooting.md#ubi-sink-invalid) · <a id="vendored-absent-local"></a>[`vendored-absent-local`](../crew/docs/troubleshooting.md#vendored-absent-local) · <a id="vendored-absent-upstream"></a>[`vendored-absent-upstream`](../crew/docs/troubleshooting.md#vendored-absent-upstream) · <a id="vendored-fetch-failed"></a>[`vendored-fetch-failed`](../crew/docs/troubleshooting.md#vendored-fetch-failed) · <a id="vendored-manifest-invalid"></a>[`vendored-manifest-invalid`](../crew/docs/troubleshooting.md#vendored-manifest-invalid) · <a id="vendored-mismatch"></a>[`vendored-mismatch`](../crew/docs/troubleshooting.md#vendored-mismatch)
+
+<a id="built-absent-inputs"></a>[`built-absent-inputs`](../crew/docs/troubleshooting.md#built-absent-inputs) · <a id="built-absent-local"></a>[`built-absent-local`](../crew/docs/troubleshooting.md#built-absent-local) · <a id="built-absent-rebuilt"></a>[`built-absent-rebuilt`](../crew/docs/troubleshooting.md#built-absent-rebuilt) · <a id="built-failed"></a>[`built-failed`](../crew/docs/troubleshooting.md#built-failed) · <a id="built-mismatch"></a>[`built-mismatch`](../crew/docs/troubleshooting.md#built-mismatch) · <a id="built-mode"></a>[`built-mode`](../crew/docs/troubleshooting.md#built-mode) · <a id="built-not-cached"></a>[`built-not-cached`](../crew/docs/troubleshooting.md#built-not-cached)
+
+<a id="vendored-mode"></a>[`vendored-mode`](../crew/docs/troubleshooting.md#vendored-mode) · <a id="vendored-not-allowlisted"></a>[`vendored-not-allowlisted`](../crew/docs/troubleshooting.md#vendored-not-allowlisted) · <a id="vendored-unreachable"></a>[`vendored-unreachable`](../crew/docs/troubleshooting.md#vendored-unreachable) · <a id="wtree-unavailable"></a>[`wtree-unavailable`](../crew/docs/troubleshooting.md#wtree-unavailable)
+<!-- gstack:moved-crew-anchors:end -->

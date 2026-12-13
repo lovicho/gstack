@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { ALL_HOST_CONFIGS } from '../hosts';
 import { generateAdversarialStep } from '../scripts/resolvers/outside-voice-steps';
 import { generateQAReview } from '../scripts/resolvers/qa';
+import { generateReviewArmy } from '../scripts/resolvers/review-army';
 import { HOST_PATHS } from '../scripts/resolvers/types';
 import { between, compact, expectAbsent, expectMentions, expectOrdered, expectTokens } from './helpers/prompt-structure';
 import { readWorkflowExcerpt } from './helpers/workflow-excerpt';
@@ -13,8 +14,8 @@ const readShip = () => readWorkflowExcerpt('ship/SKILL.md', '# Ship:', '## Impor
 const readTemplate = (name: string) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
 const reviewTemplate = readTemplate('ship/sections/review-army.md.tmpl');
 const coverageTemplate = readTemplate('ship/sections/test-coverage.md.tmpl');
-const entryTemplate = readTemplate('ship/SKILL.md.tmpl');
-const controlTemplate = between(entryTemplate, '### Ship control flow', '{{SECTION_INDEX:ship}}');
+const entryTemplate = readTemplate('ship/SKILL.md.tmpl') + '\n' + readTemplate('ship/sections/preflight.md.tmpl') + '\n' + readTemplate('ship/sections/release-prep.md.tmpl') + '\n' + readTemplate('ship/sections/verify-and-push.md.tmpl');
+const controlTemplate = between(readTemplate('ship/sections/preflight.md.tmpl'), '### Ship control flow', '{{BASE_BRANCH_DETECT}}');
 const entry = compact(entryTemplate);
 const reviewFlow = compact(reviewTemplate);
 const finalGate = compact(controlTemplate + between(entryTemplate, '## Step 16:', '## Step 17:'));
@@ -38,7 +39,7 @@ test('ship reports QA in the PR template headings, not a second combined report'
 
 test('the invocation record keeps state tokens and scoped start markers', () => {
   expectTokens(entry, ['**invocation record**', '`BUMP_LEVEL`', 'Steps 1–21', '11.5', '14.5'], 'ship entry');
-  const state = compact(between(entryTemplate, '### Keep state', '{{SECTION_INDEX:ship}}'));
+  const state = compact(between(entryTemplate, '### Keep state', '{{BASE_BRANCH_DETECT}}'));
   expectTokens(state, ['`gstack-review-log --start`', '`REVIEW_START`', '`PASS_START`', '`DESIGN_START`', '`gstack-wtree`'], 'ship state');
   expectMentions(entry, [['never', 'token']], 'ship entry');
 });
@@ -97,7 +98,7 @@ test.each(ALL_HOST_CONFIGS.map(({ name }) => name))('%s: ship adversarial approv
 test('outside challenge availability keeps the review gates and fix limit', () => {
   const adversarial = compact(readTemplate('ship/sections/adversarial.md'));
   expectTokens(adversarial, ['P0/P1', "Step 9's three-cycle fix limit"], 'ship adversarial section');
-  const standaloneReview = readTemplate('review/sections/adversarial.md');
+  const standaloneReview = readTemplate('review/sections/edge-case-audit.md');
   expectTokens(standaloneReview, ['Step 5 Fix-First'], 'review adversarial section');
   expectAbsent(standaloneReview, ['Step 11'], 'review adversarial section');
 });
@@ -110,7 +111,7 @@ test('Step 11.5 reads review records and blocks on a mismatch', () => {
 
 test('version recovery and digest generation keep their tokens', () => {
   const version = compact(between(entryTemplate, '## Step 12:', '## Step 14:'));
-  expectTokens(version, ['`baseVersion`', '`currentVersion`', 'ALREADY_BUMPED', '`agents-digest/gstack-AGENTS.md`', '`agentsDigest`', '`bun scripts/gen-agents-digest.ts`'], 'ship version step');
+  expectTokens(version, ['`baseVersion`', '`currentVersion`', 'ALREADY_BUMPED', '`agents-digest/gstack-AGENTS.md`', '`agentsDigest`', '`bun --no-env-file --config=/dev/null scripts/gen-agents-digest.ts`'], 'ship version step');
   expectAbsent(version, ['skip if ALREADY_BUMPED'], 'ship version step');
 });
 
@@ -123,7 +124,7 @@ test('distribution setup detects new targets and never invents credentials', () 
 test('ambiguous Apple targets and merge conflicts stop for AskUserQuestion', () => {
   const apple = compact(between(entryTemplate, '## Step 0.9:', '## Step 1:'));
   expectTokens(apple, ['`Package.swift`', 'AskUserQuestion'], 'ship Step 0.9');
-  const merge = compact(between(entryTemplate, '## Step 3:', '{{SECTION:tests}}'));
+  const merge = compact(readTemplate('ship/sections/preflight.md.tmpl').split('## Step 3:')[1]!);
   expectTokens(merge, ['AskUserQuestion'], 'ship Step 3');
   expectMentions(merge, [['conflict', 'stop']], 'ship Step 3');
 });
@@ -165,7 +166,7 @@ test('late verified outputs are committed before push, without tags', () => {
   expectOrdered(compact(between(entryTemplate, '### 5. Report, then push', '## Step 17:')), [/commit/i, 'continue to Step 17'], 'ship Step 16.5');
   expectMentions(entry, [['not', 'git tag']], 'ship entry');
   expectOrdered(pushFlow, ['**Non-fast-forward push:**', '**Authentication, hook or network failure:**'], 'ship Step 17');
-  expectTokens(pushFlow, ['`ALREADY_PUSHED`'], 'ship Step 17');
+  expectTokens(pushFlow, ['`already_pushed`', '`PUSH: pushed|already_pushed|failed …`'], 'ship Step 17');
 });
 
 test('Step 18 resolves open PR state before preparing the title file Step 19 posts', () => {
@@ -174,7 +175,7 @@ test('Step 18 resolves open PR state before preparing the title file Step 19 pos
   expectTokens(lookup, ['glab mr list --source-branch <branch-name> --output json'], 'ship Step 18');
   const title = compact(between(prTemplate, '### Prepare the title (Step 18)', '## Step 19:'));
   expectOrdered(title, ['{{FREE_TEXT_FILE:TITLE_FILE=pr-title}}', 'gstack-pr-title-rewrite.sh <new-version> --stdin > "$TITLE_FILE"'], 'ship Step 18 title');
-  expectTokens(title, ['`v<NEW_VERSION> <type>: <summary>`', '`v$NEW_VERSION `', "grep -Eq '^v<new-version>( |$)' \"$TITLE_FILE\""], 'ship Step 18 title');
+  expectTokens(title, ['`v<NEW_VERSION> <plain change>`', '`v$NEW_VERSION `', "grep -Eq '^v<new-version>( |$)' \"$TITLE_FILE\""], 'ship Step 18 title');
   expectAbsent(compact(entryTemplate + prTemplate), ['"<current title>"', 'NEW_TITLE'], 'ship Steps 18-19');
   expectTokens(prTemplate, ['--title-file "$TITLE_FILE"', 'exit 1', '**3**'], 'ship pr-body');
   const generated = readTemplate('ship/sections/pr-body.md');
@@ -193,7 +194,7 @@ test('linked spec discovery reads frontmatter fields and claims closure only for
 test('comment triage reports one of three statuses with fixed result strings', () => {
   const section = compact(readTemplate('ship/sections/greptile.md.tmpl'));
   expectTokens(section, ['"status":"complete|no_pr|unavailable"', '`complete`', '`no_pr`', '`unavailable`',
-    '"Greptile: no PR exists"', '"Greptile: fetched, zero comments"', '`Greptile triage: UNAVAILABLE (dispatch failed)`'], 'ship greptile section');
+    '"Review bots: not run (no PR, or both bot lists are none)"', '"Review bots: fetched, zero comments"', '`Review bot triage: UNAVAILABLE (dispatch failed)`'], 'ship greptile section');
   expectAbsent(section, ['If no PR exists, `gh` fails, the API errors, or there are zero comments'], 'ship greptile section');
 });
 
@@ -205,4 +206,40 @@ test('ship resolves branch and installed-asset references without competing inst
   const row = readTemplate('ship/SKILL.md').split('\n').find(line => line.startsWith('| exploratory QA before Fix-First'));
   expect(row, 'ship section index lost its exploratory QA row').toBeDefined();
   expectTokens(row!, ['`sections/review-army.md`'], 'ship section index');
+});
+
+test('a repository without a version source or CHANGELOG ships with one skipped line per step and a receipt that says version none (E18)', () => {
+  const step12 = compact(between(entryTemplate, '## Step 12:', '{{SECTION:changelog}}'));
+  expectTokens(step12, ['**NO_VERSION**', '`Version bump: skipped (no version source: <path, reason>)`', 'never create VERSION', '`"version":null`'], 'ship Step 12');
+  const changelog = compact(readTemplate('ship/sections/changelog.md.tmpl'));
+  expectTokens(changelog, ['**NO_VERSION (Step 12):**', '**No CHANGELOG:**', '`CHANGELOG: skipped (none at <path>)`', 'never create the file', '`"none"`'], 'ship changelog section');
+  expectOrdered(changelog, ['**NO_VERSION (Step 12):**', '**No CHANGELOG:**'], 'ship changelog section');
+});
+
+test('Step 14.5 runs the doc caps before the verification gate and records the audit for the receipt, with the owner exception shape (E11)', () => {
+  // The caps come from origin/<base>'s policy (a branch cannot raise its own cap), and the per-invocation record is cleared before the first launch.
+  expectOrdered(docsTemplate, ['rm .gstack/tmp/docs-audit.json 2>/dev/null || true', '### Continue or recover', 'gstack-ship-receipt docs-caps --base <base>', 'never the\nbranch\'s copy', '`DOCS_CAP: <path> <bytes>/<max> ok|over`', 'write the receipt\'s record to `.gstack/tmp/docs-audit.json`', '## Blocked recovery'], 'ship documentation section');
+  expectAbsent(docsTemplate, ['docs-caps --policy .gstack/ship-policy.json'], 'ship documentation section cap source');
+  expectTokens(docs, ['`DOCS_CAP: none declared`', '"status":"updated|current"', '"status":"blocked"', '"exception":{"accepted_by"', '`DOCS_AUDIT_BLOCKED`', 'An unattended run has no owner to accept: it stops here.'], 'ship documentation section');
+  const compose = between(prTemplate, 'Handoff record first', '**Existing open PR/MR**');
+  expectTokens(compose, ['--docs @.gstack/tmp/docs-audit.json', '`DOCS_AUDIT_BLOCKED`'], 'ship pr-body receipt write');
+  expectTokens(compact(between(prTemplate, '## Documentation', '## Tests')), ['`Documentation exception: accepted by <accepted_by> <date> via <via>: <reason>`'], 'ship pr-body Documentation');
+});
+
+test('Step 9.4 applies the cap before any edit, names its scratch files under .gstack/tmp/, logs Step 11 late defers, and hands reviewers the range from pass 2 (PR 1 review notes)', () => {
+  const fixFirst = between(reviewTemplate, '## Step 9.4:', '### Decide whether to repeat Step 9');
+  expectOrdered(fixFirst, ['0. **Scope the findings.**', '.gstack/tmp/review-findings-p$PASS.json', '.gstack/tmp/review-classified-p$PASS.json', '1. **Apply the cap before any edit, then classify.**', '2. **Auto-fix all AUTO-FIX items.**', '**Late defers from Step 11.**', '"skill":"review-late-defer"', '6. Persist the review result'], 'ship Step 9.4');
+  expectTokens(compact(fixFirst), ['`.gstack/tmp/review-deferred.json`', '`CYCLES >= 3`', '`PASS >= 3`', 'no `--finish` token'], 'ship Step 9.4');
+  // The sha is written into each dispatched prompt: a reviewer's shell never sees the parent's RANGE_BASE, so a variable there would silently widen the read.
+  expectTokens(reviewFlow, ['`DIFF_BASE=<diff-base>`', 'RANGE_BASE..HEAD', 'never sees your shell\'s `RANGE_BASE`'], 'ship Step 9 range');
+  expectAbsent(reviewFlow, ['DIFF_BASE=${RANGE_BASE'], 'ship Step 9 range fallback');
+  for (const host of ALL_HOST_CONFIGS) {
+    const army = generateReviewArmy({ host: host.name, skillName: 'ship', tmplPath: '', paths: HOST_PATHS[host.name] });
+    if (!army) continue;
+    expect(army.match(/DIFF_BASE=<diff-base>/g)?.length, `${host.name} ship review army range`).toBe(2);
+    expectAbsent(army, ['${RANGE_BASE'], `${host.name} ship review army fallback`);
+    expectTokens(army, ['--review-fanout auto|serial|parallel', /Fan-out: N specialists in\s+M batches of K/], `${host.name} ship review army fan-out`);
+    const review = generateReviewArmy({ host: host.name, skillName: 'review', tmplPath: '', paths: HOST_PATHS[host.name] });
+    expectAbsent(review, ['RANGE_BASE', '--review-fanout'], `${host.name} /review army`);
+  }
 });

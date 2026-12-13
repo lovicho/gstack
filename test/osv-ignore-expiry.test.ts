@@ -57,4 +57,19 @@ describe('OSV suppression expiry', () => {
     expect(report.steps[0].env.SCAN_RESULT).toBe('${{ needs.scan.result }}');
     for (const text of ['"$SCAN_RESULT" = "failure"', 'gh issue create', 'gh issue comment', 'gh issue close']) expect(run).toContain(text);
   });
+
+  test('image-size resolves to a fixed 2.x (>=2.2.0) and its suppressions are gone (#2753)', () => {
+    const toml = fs.readFileSync(path.join(ROOT, CONFIG), 'utf8');
+    expect(toml).not.toMatch(/GHSA-(?:5p2g-fcmc-qvqq|w3rx-r6r6-pgpr)/);
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+    expect(pkg.overrides['image-size']).toBe('^2.2.0');
+    // html-to-docx 2.0+ depends on image-size ^2.2.0 and imports it externally;
+    // the override still pins any transitive consumer off vulnerable 1.x.
+    const lock = fs.readFileSync(path.join(ROOT, 'bun.lock'), 'utf8');
+    expect(lock).toMatch(/"html-to-docx": \["html-to-docx@[^"]+", "", \{ "dependencies": \{[^}]*"image-size": "\^2\./);
+    const resolved = [...lock.matchAll(/"image-size@(\d+\.\d+\.\d+)"/g)].map(m => m[1]);
+    expect(resolved.length).toBeGreaterThan(0);
+    for (const v of resolved) expect(Bun.semver.satisfies(v, '>=2.2.0'), `image-size@${v} must be >=2.2.0`).toBe(true);
+    expect(lock).not.toMatch(/"image-size": \["image-size@1\./);
+  });
 });

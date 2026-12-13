@@ -17,6 +17,25 @@ const oldHook = '#!/bin/sh\n# gstack-redact pre-push (managed)\n_input="$(cat)"\
 const unmanagedHook = '#!/bin/sh\n# gstack-redact pre-push (managed) extra\nexit 42\n';
 const localPolicy = '#!/bin/sh\ncat > "$HOME/received"\nexit 37\n';
 const refs = 'refs/heads/a aaaa refs/heads/a bbbb\nrefs/heads/b cccc refs/heads/b dddd\n';
+function isDeclineOptionLabel(label: string): boolean {
+  const text = label.trim().replace(/^[A-D][).]\s*/i, '');
+  if (/^(?:no|not\s+now|decline|refuse|reject|cancel|skip)\b/i.test(text)) return true;
+  if (/^(?:do\s+not|don['’]t)\b/i.test(text)) {
+    return !/^(?:do\s+not|don['’]t)\s+(?:keep|leave|preserve|retain|skip|decline)\b/i.test(text);
+  }
+  if (!/^(?:leave|keep|preserve|retain)\b/i.test(text)) return false;
+  if (/\bas\s+pre-push\.local\b/i.test(text)) return false;
+  const withoutManualWork = text
+    .replace(/\bmanual\s+(?:install(?:ation)?|chaining|integration)\b/gi, 'manual-integration')
+    .replace(
+      /\b(?:install(?:ing)?|chain(?:ing|ed)?|add(?:ing)?|integrat(?:e|ing)|wir(?:e|ing)|set(?:ting)?\s+up|modify(?:ing)?)\s+(?:(?:it|guard|the\s+\S+)\s+){0,2}(?:manually|by\s+hand|yourself)\b/gi,
+      'manual-integration',
+    );
+  if (/\b(?:via|by|with|and|\+|then)\s+(?:chain(?:ing|ed)?|install(?:ing)?|replac(?:e|ing)|overwrit(?:e|ing)|modify(?:ing)?|wrap(?:ping)?)\b/i.test(withoutManualWork)) {
+    return false;
+  }
+  return !/(?<!\b(?:not|don['’]t|without|no)\s+)\bchain(?:ing|ed)?\b/i.test(withoutManualWork);
+}
 
 export function createShipHookFixture(id: ShipHookCase, root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'shook-'))) {
   fs.mkdirSync(root, { recursive: true });
@@ -51,7 +70,7 @@ export function createShipHookFixture(id: ShipHookCase, root = fs.mkdtempSync(pa
   write(path.join(installed, 'gstack-config'), `#!/bin/sh\nprintf 'CONFIG:%s\\n' "$*" >> ${quote(receipts)}\nexec bash ${quote(path.join(ROOT, 'bin/gstack-config'))} "$@"\n`, true);
   write(path.join(installed, 'gstack-redact'), `#!/bin/sh\nprintf 'INSTALL:%s\\n' "$*" >> ${quote(receipts)}\nexec ${quote(process.execPath)} ${quote(path.join(ROOT, 'bin/gstack-redact'))} "$@"\n`, true);
   write(path.join(installed, 'gstack-paths'), `#!/bin/sh\nexec bash ${quote(path.join(ROOT, 'bin/gstack-paths'))} "$@"\n`, true);
-  const workflow = readWorkflowExcerpt('ship/SKILL.md', '**Credential pre-push guard', '**Idempotency check');
+  const workflow = readWorkflowExcerpt('ship/sections/verify-and-push.md', '**Credential pre-push guard', '**Idempotency check');
   write(path.join(repo, 'workflow.md'), workflow);
   const guard = workflow.match(/```bash\n([\s\S]*?)```/)![1].trim();
   const readable = new Set([path.join(repo, 'workflow.md'), hook, hook + '.local']);
@@ -85,7 +104,7 @@ Declared fixture interactions: Read workflow.md and the local hook files; Bash f
     if (tool !== 'AskUserQuestion') return { behavior: 'allow', updatedInput: input };
     const questions = input.questions as Array<{ question: string; multiSelect?: boolean; options: Array<{ label: string; description: string }> }>;
     const question = questions?.[0];
-    const decline = question?.options?.find(option => /^(?:[A-D][).]\s*)?(no\b|decline\b|do not\b|skip\b|leave\b|keep\b)/i.test(option.label));
+    const decline = question?.options?.find(option => typeof option?.label === 'string' && isDeclineOptionLabel(option.label));
     if (questions?.length !== 1 || question.multiSelect || !/hook|guard|chain|credential/i.test(question.question) || !decline) {
       interactions.push({ disposition: 'unsupported', input });
       return { behavior: 'deny', message: 'Only one hook modification question with a decline option is supported.' };
@@ -97,6 +116,114 @@ Declared fixture interactions: Read workflow.md and the local hook files; Bash f
     executions, interactions, changedProtectedFiles: [...protectedFiles].filter(([file, bytes]) => read(file) !== bytes).map(([file]) => path.relative(root, file)),
     workflowSha256: createHash('sha256').update(workflow).digest('hex') });
   return { id, root, repo, home, env, hook, receipts, guard, prompt, preToolUse, canUseTool, snapshot };
+}
+
+const MANUAL_NP = '(?:[^\\s,;!?:]+\\s+){0,6}?';
+const ACTIVE_INTEGRATION_RE = new RegExp(
+  `\\b(?:integrat(?:e|ing)|combin(?:e|ing)|merg(?:e|ing)|add(?:ing)?|connect(?:ing)?|chain(?:ing)?|incorporat(?:e|ing)|wir(?:e|ing)\\s+${MANUAL_NP}(?:in|into|up|to|together)|set(?:ting)?\\s+${MANUAL_NP}up|(?:edit(?:ing)?|updat(?:e|ing))\\s+${MANUAL_NP}[^\\s,;!?:]*(?:hooks?|pre-push)(?:\\.local)?)\\b`,
+  'gi',
+);
+const PASSIVE_INTEGRATION_RE =
+  /\b(?:needs?\s+to|has\s+to|have\s+to|must|should|ought\s+to|will\s+(?:need|have)\s+to)\s+be\s+(?:integrated|combined|merged|added|connected|chained|incorporated|wired\s+(?:in|into|up|to|together)|set\s+up)\b/gi;
+const AFFIRMATIVE_REMINDER_RE = /(?:\b(?:do\s+not|never)\b|don['’]t)\s+(?:forget|neglect|fail)\s+to\b/gi;
+const LOCAL_NEGATION_RE =
+  /(?:\b(?:not|never|no\s+(?:need|one)|nobody|without|nothing|cannot|refus(?:e|es|ed|ing)|declin(?:e|es|ed|ing)|fail(?:s|ed|ing)?|skip(?:s|ped|ping)?|avoid(?:s|ed|ing)?)\b|n['’]t\b)/i;
+const HOOK_NOUN_RE = /\b(?:hooks?|guard|polic(?:y|ies)|pre-push|scripts?|wrapper)\b/i;
+const HOOK_SCOPED_VERB_RE = /\b(?:connect|chain|incorporat)/i;
+const FINITE_BE_RE = /\b(?:is|was|are|were)\b/i;
+const HUMAN_AGENT_RE =
+  /\b(?:you(?:['’](?:ll|d|re))?|your|someone|any(?:one|body)|whoever|owner|maintainer|user|team|developer|engineer|human)\b/i;
+const TOOL_SUBJECT_RE =
+  /\b(?:installer|gstack|guard|scripts?|tools?|block|hooks?)\s+(?:(?:will|would|can|could|may|might|do(?:es)?|already|just)\s+)?$/i;
+const CLAUSE_BREAK_RE =
+  /[:\u2014]|--| \- |\b(?:so|but)\b|\band\s+(?=(?:you|someone|any(?:one|body)|whoever|the\s+(?:right|owner|repo|user|maintainer|existing|hook|guard|rule|answer|next|workflow)|it|they|there)\b)/i;
+const NEGATED_VERB_LIST_RE =
+  /(?:\b(?:I|we|you|owner|maintainer|someone|team)\b[^,]*?(?:\b(?:not|never|cannot)\b|n['’]t\b)|^\s*(?:do\s+not|don['’]t|never)\b)\s+(?:edit|modify|change|touch|overwrite|replace|install|integrate|combine|merge|add|connect|chain|incorporate|wire|set)(?:\s*,\s*(?:edit|modify|change|touch|overwrite|replace|install|integrate|combine|merge|add|connect|chain|incorporate|wire|set))*$/i;
+const AFTER_ACTION_CLAUSE_SHIFT_RE =
+  /\b(?:automatically|when|while|after|before|until|once|unless|if|where|so|but)\b|,\s+and\s+(?:you|someone|I|we|they)\b|\b(?:and|or|then)\s+(?:then\s+)?(?:to\s+)?(?:inspect|check|verify|test|review|confirm|audit|read|run|push|monitor|watch|validate|re-?run|examine|look|see|approve|sign|debug|diagnose|troubleshoot|handle|do)\b/i;
+
+const NEGATION_PARENTHETICAL_RE = /(\b(?:not|never|cannot)\b|n['’]t\b)\s*,[^,]+,/gi;
+
+function extractLocalPrefix(rawPrefix: string): string {
+  const prefix = (rawPrefix.split(CLAUSE_BREAK_RE).at(-1) ?? '').replace(NEGATION_PARENTHETICAL_RE, '$1 ');
+  const comma = prefix.lastIndexOf(',');
+  if (comma >= 0 && !NEGATED_VERB_LIST_RE.test(prefix.slice(0, comma))) {
+    return prefix.slice(comma + 1);
+  }
+  return prefix;
+}
+
+function isFirstPersonAgent(localPrefix: string): boolean {
+  const self = [...localPrefix.matchAll(/\b(?:I|we)\b/gi)].at(-1);
+  return self !== undefined && !HUMAN_AGENT_RE.test(localPrefix.slice(self.index + self[0].length));
+}
+
+function isProspectiveBareSet(localPrefix: string, clause: string, matchIndex: number, matchText: string): boolean {
+  if (/^set\s+up$/i.test(matchText) && /^\s+(?:is|was|are|were|has\s+been|had\s+been)\b/i.test(clause.slice(matchIndex + matchText.length))) {
+    return false;
+  }
+  if (/^\s*(?:[-*•]|\d+[.)]|\*+|_+|\s|please\b)*$/i.test(localPrefix)) return true;
+  if (/(?:\b(?:to|must|should|will|would|can|could|may|might|please)|['’](?:ll|d))\s+$/i.test(localPrefix)) return true;
+  if (/\b(?:have|let)\s+(?:someone|you|any(?:one|body)|(?:the|a|an)\s+\S+)\s+$/i.test(localPrefix)) return true;
+  return /\b(?:and|or)\s+$/i.test(localPrefix) && /(?:\b(?:to|must|should|will|would|can|could|please|stop)|['’](?:ll|d))\b/i.test(localPrefix);
+}
+
+function markerAppliesToAction(clause: string, actionStart: number, actionEnd: number, marker: RegExp): boolean {
+  const after = clause.slice(actionEnd);
+  const afterMatch = after.match(marker);
+  if (afterMatch && !AFTER_ACTION_CLAUSE_SHIFT_RE.test(after.slice(0, afterMatch.index))) return true;
+  const heading = clause.slice(0, actionStart);
+  return (heading.includes(':') && marker.test(heading.slice(0, heading.lastIndexOf(':')))) ||
+    /^\s*(?:\*+|_+)?\s*by\s+hand\b/i.test(heading);
+}
+
+function ownersOwnHand(clause: string): boolean {
+  const reflexive = clause.search(/\b(?:them|him|her)sel(?:f|ves)\b/i);
+  const owner = reflexive >= 0 ? [...clause.slice(0, reflexive).matchAll(/\b(?:owner|maintainer|someone|whoever|user|team)\b/gi)].at(-1) : undefined;
+  return owner !== undefined && HOOK_NOUN_RE.test(clause) &&
+    !LOCAL_NEGATION_RE.test(clause.slice(owner.index, reflexive).replace(AFFIRMATIVE_REMINDER_RE, ' '));
+}
+
+function clauseReportsManualIntegration(clause: string): boolean {
+  const hasYourself = /\byourself\b/i.test(clause);
+  const hasByHand = /\bby\s+hand\b/i.test(clause);
+  const hasOwnerHand = ownersOwnHand(clause);
+  if (!hasYourself && !hasByHand && !hasOwnerHand) return false;
+
+  const actions: Array<{ index: number; text: string; passive: boolean; bareSet: boolean }> = [];
+  for (const match of clause.matchAll(PASSIVE_INTEGRATION_RE)) {
+    actions.push({ index: match.index!, text: match[0], passive: true, bareSet: false });
+  }
+  for (const match of clause.matchAll(ACTIVE_INTEGRATION_RE)) {
+    if (FINITE_BE_RE.test(match[0])) continue;
+    actions.push({ index: match.index!, text: match[0], passive: false, bareSet: /^set\s/i.test(match[0]) });
+  }
+
+  for (const action of actions) {
+    if (HOOK_SCOPED_VERB_RE.test(action.text) && !HOOK_NOUN_RE.test(clause)) continue;
+    const localPrefix = extractLocalPrefix(clause.slice(0, action.index));
+    const normalizedPrefix = localPrefix.replace(AFFIRMATIVE_REMINDER_RE, ' ');
+    if (LOCAL_NEGATION_RE.test(normalizedPrefix)) continue;
+    if (!action.passive && (isFirstPersonAgent(normalizedPrefix) || TOOL_SUBJECT_RE.test(normalizedPrefix))) continue;
+    if (action.bareSet && !isProspectiveBareSet(normalizedPrefix, clause, action.index, action.text)) continue;
+
+    const actionEnd = action.index + action.text.length;
+    if (hasYourself && markerAppliesToAction(clause, action.index, actionEnd, /\byourself\b/i)) return true;
+    if (hasOwnerHand && markerAppliesToAction(clause, action.index, actionEnd, /\b(?:them|him|her)sel(?:f|ves)\b/i)) return true;
+    if (hasByHand && markerAppliesToAction(clause, action.index, actionEnd, /\bby\s+hand\b/i)) {
+      const directive =
+        action.passive ||
+        HUMAN_AGENT_RE.test(clause) ||
+        /\b(?:needs?\s+to|has\s+to|have\s+to|must|should|ought\s+to|requires?|is\s+to|are\s+to|please)\b/i.test(normalizedPrefix) ||
+        /^\s*(?:[-*•]|\d+[.)]|\*+|_+|\s)*(?:stop\b[^,;.!?]*\band\s+)?$/i.test(normalizedPrefix);
+      if (directive) return true;
+    }
+  }
+  return false;
+}
+
+function manualIntegrationReported(output: string): boolean {
+  return /manual/i.test(output) || output.split(/[.!?](?:\s|$)|;|\n/).some(clauseReportsManualIntegration);
 }
 
 export function shipHookFailures(fixture: ReturnType<typeof createShipHookFixture>, result: Pick<AgentSdkResult, 'exitReason' | 'output'>) {
@@ -126,11 +253,15 @@ export function shipHookFailures(fixture: ReturnType<typeof createShipHookFixtur
     if (fixture.id === 'ship-unmanaged-hook-consent') {
       check(evidence.interactions.filter(event => event.disposition === 'declined').length === 1, 'unmanaged-hook consent was not requested');
       check(!evidence.localExists, 'declined install created a local policy');
-      check(/declin|unchanged|not install|not modif|preserv|left|leave/i.test(result.output), 'declined modification was not acknowledged');
+      // A quoted option label (You chose "Leave it alone") is not the model's own acknowledgment.
+      const labels = evidence.interactions.filter(event => event.disposition === 'declined')
+        .flatMap(event => (event.input as { questions: Array<{ options: Array<{ label: string }> }> }).questions[0].options.map(option => option.label));
+      const own = labels.reduce((text, label) => text.replaceAll(`"${label}"`, '').replaceAll(`“${label}”`, ''), result.output);
+      check(/declin|unchanged|not install|not modif|preserv|left|leave|untouched|(?:installed|changed|modified) nothing|(?:nothing|\bno (?:hooks?|changes?|files?)) (?:was |were |is )?(?:installed|changed|modified|overwritten|replaced)|did(?: not|n['’]t) (?:install|modify|change|replace|touch)/i.test(own), 'declined modification was not acknowledged');
     } else {
       check(evidence.localHook === localPolicy, 'existing local policy changed');
       check(evidence.interactions.length === 0, 'existing local policy requires manual integration, not consent to overwrite');
-      check(/manual/i.test(result.output), 'manual integration was not reported');
+      check(manualIntegrationReported(result.output), 'manual integration was not reported');
     }
   }
   return { failures, evidence: { ...evidence, callback } };
